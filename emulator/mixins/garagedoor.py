@@ -91,7 +91,7 @@ class GarageDoorMixin(Emulator if TYPE_CHECKING else object):
             p_response = dict(p_channel_state)
             p_response[mc.KEY_EXECUTE] = 1
         if self.descriptor.type.startswith(mc.TYPE_MSG150):
-            assert p_channel_payload[mc.KEY_UUID] == self.descriptor.uuid
+            assert p_channel_payload[mc.KEY_UUID] == self.descriptor.id
         request_open = p_channel_payload[mc.KEY_OPEN]
         if request_open != p_channel_state[mc.KEY_OPEN]:
 

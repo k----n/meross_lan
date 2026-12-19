@@ -82,13 +82,15 @@ class EntityTest(EntityComponentTest):
                 await self._async_test_msg150_recheck(entity)
                 await self._async_test_msg150_light(entity)
                 await self._async_test_msg150_obstruction(entity)
-                buzzer = entity.parent.ns_handlers[
-                    mn.Appliance_GarageDoor_Config
-                ].parsers[mc.KEY_BUZZERENABLE]
-                await buzzer.async_turn_off()
-                await self._async_test_cover_transition(entity)
-                await self._async_test_cover_transition(entity)
+                handler = entity.parent.ns_handlers[mn.Appliance_GarageDoor_Config]
+                buzzer = handler.parsers[mc.KEY_BUZZERENABLE]
+                delay = handler.parsers[mc.KEY_BUZZERDELAYTIME]
+                await delay.async_set_native_value(10)
                 await buzzer.async_turn_on()
+                await self._async_test_cover_transition(entity)
+                await self._async_test_cover_transition(entity)
+                await buzzer.async_turn_off()
+                await delay.async_set_native_value(0)
                 await self._async_test_msg150_activity(entity)
         elif isinstance(entity, RollerShutter):
             # RollerShutter could need at least a run to enable

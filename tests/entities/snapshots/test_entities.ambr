@@ -16072,3 +16072,266 @@
     }),
   })
 # ---
+# name: test_entities[01234567890123456789012345678930]
+  dict({
+    '0_obstruction': dict({
+      'class': <class 'custom_components.meross_lan.devices.garagedoor.GarageObstructionBinarySensor'>,
+      'device_class': <BinarySensorDeviceClass.PROBLEM: 'problem'>,
+      'index': SimpleIndexValue({
+        'channel': 0,
+      }),
+      'key_value': ('obstruction',),
+      'ns': Namespace(Appliance.GarageDoor.State, key=state, index=channel),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_0_obstruction',
+    }),
+    '0_problem': dict({
+      'class': <class 'custom_components.meross_lan.devices.garagedoor.GarageTimeoutBinarySensor'>,
+      'device_class': <BinarySensorDeviceClass.PROBLEM: 'problem'>,
+      'index': NoneIndexValue({
+      }),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_0_problem',
+    }),
+    'appliance_system_debug__cloud_linkStatus': dict({
+      'class': <class 'custom_components.meross_lan.devices.system_debug.SystemDebugCloudConnection'>,
+      'device_class': <BinarySensorDeviceClass.CONNECTIVITY: 'connectivity'>,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('cloud', 'linkStatus'),
+      'ns': Namespace(Appliance.System.Debug, key=debug, index=none),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_appliance_system_debug__cloud_linkStatus',
+    }),
+    'appliance_system_debug__cloud_sysDisconnectCount': dict({
+      'class': <class 'custom_components.meross_lan.devices.system_debug.SystemDebugSensor'>,
+      'device_class': None,
+      'device_scale': 1,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('cloud', 'sysDisconnectCount'),
+      'native_unit_of_measurement': None,
+      'ns': Namespace(Appliance.System.Debug, key=debug, index=none),
+      'options': None,
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_appliance_system_debug__cloud_sysDisconnectCount',
+    }),
+    'appliance_system_debug__network_channel': dict({
+      'class': <class 'custom_components.meross_lan.devices.system_debug.SystemDebugSensor'>,
+      'device_class': None,
+      'device_scale': 1,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('network', 'channel'),
+      'native_unit_of_measurement': None,
+      'ns': Namespace(Appliance.System.Debug, key=debug, index=none),
+      'options': None,
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_appliance_system_debug__network_channel',
+    }),
+    'appliance_system_debug__network_rssi': dict({
+      'class': <class 'custom_components.meross_lan.devices.system_debug.SystemDebugSensor'>,
+      'device_class': <SensorDeviceClass.SIGNAL_STRENGTH: 'signal_strength'>,
+      'device_scale': 1,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('network', 'rssi'),
+      'native_unit_of_measurement': 'dBm',
+      'ns': Namespace(Appliance.System.Debug, key=debug, index=none),
+      'options': None,
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_appliance_system_debug__network_rssi',
+    }),
+    'appliance_system_debug__network_wifiDisconnectCount': dict({
+      'class': <class 'custom_components.meross_lan.devices.system_debug.SystemDebugSensor'>,
+      'device_class': None,
+      'device_scale': 1,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('network', 'wifiDisconnectCount'),
+      'native_unit_of_measurement': None,
+      'ns': Namespace(Appliance.System.Debug, key=debug, index=none),
+      'options': None,
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_appliance_system_debug__network_wifiDisconnectCount',
+    }),
+    'appliance_system_debug__system_memFree': dict({
+      'class': <class 'custom_components.meross_lan.devices.system_debug.SystemDebugSensor'>,
+      'device_class': <SensorDeviceClass.DATA_SIZE: 'data_size'>,
+      'device_scale': 1,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('system', 'memFree'),
+      'native_unit_of_measurement': <UnitOfInformation.BYTES: 'B'>,
+      'ns': Namespace(Appliance.System.Debug, key=debug, index=none),
+      'options': None,
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_appliance_system_debug__system_memFree',
+    }),
+    'appliance_system_debug__system_sysUpTime': dict({
+      'class': <class 'custom_components.meross_lan.devices.system_debug.UptimeSensor'>,
+      'device_class': <SensorDeviceClass.TIMESTAMP: 'timestamp'>,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('system', 'sysUpTime'),
+      'native_unit_of_measurement': None,
+      'ns': Namespace(Appliance.System.Debug, key=debug, index=none),
+      'options': None,
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_appliance_system_debug__system_sysUpTime',
+    }),
+    'button_refresh': dict({
+      'class': <class 'custom_components.meross_lan.button.PersistentButton'>,
+      'device_class': <ButtonDeviceClass.UPDATE: 'update'>,
+      'index': NoneIndexValue({
+      }),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_button_refresh',
+    }),
+    'button_reload': dict({
+      'class': <class 'custom_components.meross_lan.button.PersistentButton'>,
+      'device_class': <ButtonDeviceClass.RESTART: 'restart'>,
+      'index': NoneIndexValue({
+      }),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_button_reload',
+    }),
+    'config_buzzerDelayTime': dict({
+      'class': <class 'custom_components.meross_lan.devices.garagedoor.GarageConfigNumber'>,
+      'device_class': <NumberDeviceClass.DURATION: 'duration'>,
+      'device_scale': 1000,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('buzzerDelayTime',),
+      'native_unit_of_measurement': <UnitOfTime.SECONDS: 's'>,
+      'ns': Namespace(Appliance.GarageDoor.Config, key=config, index=none),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_config_buzzerDelayTime',
+    }),
+    'config_buzzerEnable': dict({
+      'class': <class 'custom_components.meross_lan.devices.garagedoor.GarageConfigSwitch'>,
+      'device_class': <SwitchDeviceClass.SWITCH: 'switch'>,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('buzzerEnable',),
+      'ns': Namespace(Appliance.GarageDoor.Config, key=config, index=none),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_config_buzzerEnable',
+    }),
+    'config_doorCloseDuration': dict({
+      'class': <class 'custom_components.meross_lan.devices.garagedoor.GarageConfigNumber'>,
+      'device_class': <NumberDeviceClass.DURATION: 'duration'>,
+      'device_scale': 1000,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('doorCloseDuration',),
+      'native_unit_of_measurement': <UnitOfTime.SECONDS: 's'>,
+      'ns': Namespace(Appliance.GarageDoor.Config, key=config, index=none),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_config_doorCloseDuration',
+    }),
+    'config_doorOpenDuration': dict({
+      'class': <class 'custom_components.meross_lan.devices.garagedoor.GarageConfigNumber'>,
+      'device_class': <NumberDeviceClass.DURATION: 'duration'>,
+      'device_scale': 1000,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('doorOpenDuration',),
+      'native_unit_of_measurement': <UnitOfTime.SECONDS: 's'>,
+      'ns': Namespace(Appliance.GarageDoor.Config, key=config, index=none),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_config_doorOpenDuration',
+    }),
+    'config_led': dict({
+      'class': <class 'custom_components.meross_lan.devices.garagedoor.GarageConfigSwitchMSG150'>,
+      'device_class': <SwitchDeviceClass.SWITCH: 'switch'>,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('led',),
+      'ns': Namespace(Appliance.GarageDoor.Config, key=config, index=none),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_config_led',
+    }),
+    'config_lockRemote': dict({
+      'class': <class 'custom_components.meross_lan.devices.garagedoor.GarageConfigSwitchMSG150'>,
+      'device_class': <SwitchDeviceClass.SWITCH: 'switch'>,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('lockRemote',),
+      'ns': Namespace(Appliance.GarageDoor.Config, key=config, index=none),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_config_lockRemote',
+    }),
+    'config_obEnable': dict({
+      'class': <class 'custom_components.meross_lan.devices.garagedoor.GarageConfigSwitchMSG150'>,
+      'device_class': <SwitchDeviceClass.SWITCH: 'switch'>,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('obEnable',),
+      'ns': Namespace(Appliance.GarageDoor.Config, key=config, index=none),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_config_obEnable',
+    }),
+    'config_signalDuration': dict({
+      'class': <class 'custom_components.meross_lan.devices.garagedoor.GarageConfigNumber'>,
+      'device_class': <NumberDeviceClass.DURATION: 'duration'>,
+      'device_scale': 1000,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('signalDuration',),
+      'native_unit_of_measurement': <UnitOfTime.SECONDS: 's'>,
+      'ns': Namespace(Appliance.GarageDoor.Config, key=config, index=none),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_config_signalDuration',
+    }),
+    'dnd': dict({
+      'class': <class 'custom_components.meross_lan.light.DNDLight'>,
+      'device_class': None,
+      'effect_list': None,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('mode',),
+      'ns': Namespace(Appliance.System.DNDMode, key=DNDMode, index=none),
+      'supported_features': <LightEntityFeature: 0>,
+      'unique_id': '01234567890123456789012345678930_dnd',
+    }),
+    'sensor_protocol': dict({
+      'class': <class 'custom_components.meross_lan.sensor.ProtocolSensor'>,
+      'device_class': <SensorDeviceClass.ENUM: 'enum'>,
+      'index': NoneIndexValue({
+      }),
+      'native_unit_of_measurement': None,
+      'options': list([
+        'disconnected',
+        <Transport.BLUETOOTH: 'bluetooth'>,
+        <Transport.HTTP: 'http'>,
+        <Transport.MQTT: 'mqtt'>,
+      ]),
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_sensor_protocol',
+    }),
+    'signal_strength': dict({
+      'class': <class 'custom_components.meross_lan.sensor.SignalStrengthSensor'>,
+      'device_class': None,
+      'device_scale': 1,
+      'index': NoneIndexValue({
+      }),
+      'key_value': ('signal',),
+      'native_unit_of_measurement': '%',
+      'ns': Namespace(Appliance.System.Runtime, key=runtime, index=none),
+      'options': None,
+      'supported_features': None,
+      'unique_id': '01234567890123456789012345678930_signal_strength',
+    }),
+    0: dict({
+      'class': <class 'custom_components.meross_lan.devices.garagedoor.GarageDoor'>,
+      'device_class': <CoverDeviceClass.GARAGE: 'garage'>,
+      'index': SimpleIndexValue({
+        'channel': 0,
+      }),
+      'ns': Namespace(Appliance.GarageDoor.State, key=state, index=channel),
+      'supported_features': <CoverEntityFeature: 3>,
+      'unique_id': '01234567890123456789012345678930_0',
+    }),
+  })
+# ---
