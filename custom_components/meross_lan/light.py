@@ -793,6 +793,7 @@ class DNDLight(mle.BinaryParser, light.LightEntity):
     _INIT_value_on = 0
     _INIT_value_off = 1
     # HA core entity attributes:
+    _attr_name = "Status LED"
     _attr_color_mode = ColorMode.ONOFF
     _attr_entity_category = mle.BinaryParser.EntityCategory.CONFIG
     _attr_supported_color_modes = {ColorMode.ONOFF}

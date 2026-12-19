@@ -266,16 +266,17 @@ class _DurationHelper:
 class GarageDoorMultipleConfig(MappingParser):
 
     _INIT_parser_defs = {
-        mc.KEY_BUZZERENABLE: GarageConfigSwitch.DEF(),
+        mc.KEY_BUZZERENABLE: GarageConfigSwitch.DEF(name="Buzzer"),
         mc.KEY_DOORENABLE: GarageEnableSwitch.DEF(),
         mc.KEY_SIGNALDURATION: GarageConfigNumber.DEF(
+            name="Signal duration",
             native_step=0.1,
             native_min_value=0.1,
         ),
         mc.KEY_SIGNALCLOSE: GarageConfigNumber.DEF(),
         mc.KEY_SIGNALOPEN: GarageConfigNumber.DEF(),
-        mc.KEY_DOORCLOSEDURATION: GarageConfigNumber.DEF(),
-        mc.KEY_DOOROPENDURATION: GarageConfigNumber.DEF(),
+        mc.KEY_DOORCLOSEDURATION: GarageConfigNumber.DEF(name="Door closing duration"),
+        mc.KEY_DOOROPENDURATION: GarageConfigNumber.DEF(name="Door opening duration"),
     }
 
 
@@ -314,7 +315,7 @@ class GarageDoorConfig(MappingParserHandler):
                     name="Obstruction reporting"
                 ),
                 mc.KEY_LOCKREMOTE: GarageConfigSwitchMSG150.DEF(name="Remote lock"),
-                mc.KEY_BUZZERDELAYTIME: GarageConfigNumber.DEF(),
+                mc.KEY_BUZZERDELAYTIME: GarageConfigNumber.DEF(name="Buzzer delay"),
             }
             # FW 7.1.8 does not PUSH Config updates for light changes made by
             # motion or the wall panel. Cloud polling keeps the config default.
