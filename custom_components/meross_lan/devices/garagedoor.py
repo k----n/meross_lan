@@ -1,335 +1,360 @@
-from time import time
-import typing
+from typing import TYPE_CHECKING, override
 
 from homeassistant.core import Context
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.entity_registry import RegistryEntryDisabler
 from homeassistant.util.dt import now
 
-from ..binary_sensor import MLBinarySensor
-from ..const import (
-    CONF_PROTOCOL_HTTP,
-    PARAM_GARAGEDOOR_LIGHT_UPDATE_PERIOD,
-    PARAM_GARAGEDOOR_TRANSITION_MAXDURATION,
-    PARAM_GARAGEDOOR_TRANSITION_MINDURATION,
-)
-from ..cover import MLCover
-from ..helpers import clamp, entity as me, versiontuple
-from ..helpers.namespaces import NamespaceHandler, mc, mn
+from ..binary_sensor import BinarySensorEntity, BinarySensorParser
+from ..cover import Cover
+from ..helpers import clamp
 from ..logbook import EVENT_GARAGEDOOR_TRIGGER
-from ..number import MLConfigNumber, MLEmulatedNumber, MLNumber
-from ..switch import MLSwitch
+from ..merossclient import extract_dict_payloads
+from ..merossclient.client import Transport
+from ..merossclient.device.handler import (
+    MappingParser,
+    MappingParserHandler,
+    NamespaceHandler,
+)
+from ..merossclient.protocol import const as mc, namespaces as mn
+from ..number import EmulatedNumber, NumberParser
+from ..switch import SwitchParser
 
-if typing.TYPE_CHECKING:
-    from typing import Unpack
+if TYPE_CHECKING:
+    from typing import Any, Final, NotRequired, Unpack
 
-    from ..helpers.device import Device, DigestInitReturnType
+    from ..helpers.device import Device, MerossMessage
+    from ..helpers.entity import ValueParser
     from ..merossclient.protocol import types as mt
+    from ..number import NumberEntity
 
 
-class MLGarageTimeoutBinarySensor(me.MEPartialAvailableMixin, MLBinarySensor):
+class GarageTimeoutBinarySensor(BinarySensorEntity):
 
     # the time at which the transition timeout occurred
     ATTR_TRANSITION_TIMEOUT = "transition_timeout"
     # the target state which was not reached
     ATTR_TRANSITION_TARGET = "transition_target"
 
+    _INIT_entity_key = "problem"
+    _INIT_is_on = False
+    _INIT_extra_state_attributes = dict
+
     # HA core entity attributes:
+    _attr_device_class = BinarySensorEntity.DeviceClass.PROBLEM
+    _attr_entity_category = BinarySensorEntity.EntityCategory.DIAGNOSTIC
     _unrecorded_attributes = frozenset(
-        {
-            ATTR_TRANSITION_TARGET,
-            ATTR_TRANSITION_TIMEOUT,
-            *MLBinarySensor._unrecorded_attributes,
-        }
+        (ATTR_TRANSITION_TARGET, ATTR_TRANSITION_TIMEOUT)
     )
-    entity_category = MLBinarySensor.EntityCategory.DIAGNOSTIC
 
-    def __init__(self, garage: "MLGarage"):
-        self.extra_state_attributes = {}
-        super().__init__(
-            garage.manager,
-            garage.channel,
-            "problem",
-            self.DeviceClass.PROBLEM,
-            device_value=False,
-        )
+    _AUTO_INIT = ("extra_state_attributes",)
 
-    def update_ok(self, was_closing):
+    def update_ok(self, was_closing, /):
         extra_state_attributes = self.extra_state_attributes
         if extra_state_attributes.get(self.ATTR_TRANSITION_TARGET) == (
-            MLCover.CoverState.CLOSED if was_closing else MLCover.CoverState.OPEN
+            Cover.CoverState.CLOSED if was_closing else Cover.CoverState.OPEN
         ):
             extra_state_attributes.pop(self.ATTR_TRANSITION_TIMEOUT, None)
             extra_state_attributes.pop(self.ATTR_TRANSITION_TARGET, None)
-        self.update_onoff(False)
+        self.update_boolean_value(False)
 
-    def update_timeout(self, was_closing):
+    def update_timeout(self, was_closing, /):
         self.extra_state_attributes[self.ATTR_TRANSITION_TARGET] = (
-            MLCover.CoverState.CLOSED if was_closing else MLCover.CoverState.OPEN
+            Cover.CoverState.CLOSED if was_closing else Cover.CoverState.OPEN
         )
         self.extra_state_attributes[self.ATTR_TRANSITION_TIMEOUT] = now().isoformat()
         self.is_on = True
         self.flush_state()
 
 
-class MLGarageObstructionBinarySensor(MLBinarySensor):
-    """MSG150 obstruction status: 1 detected, 2 cleared, others unknown."""
+class GarageObstructionBinarySensor(BinarySensorParser):
+    """
+    Binary sensor for MSG150 obstruction status (1: detected, 2: cleared).
+    """
 
-    def __init__(self, garage: "MLGarage"):
-        super().__init__(
-            garage.manager,
-            garage.channel,
-            mc.KEY_OBSTRUCTION,
-            self.DeviceClass.PROBLEM,
-            name="Obstruction",
-        )
+    _INIT_entity_key = mc.KEY_OBSTRUCTION
+    _INIT_key_value = BinarySensorParser.KeyValue(mc.KEY_OBSTRUCTION)
+    _INIT_value_off = 2
 
-    def update_obstruction(self, value):
-        self.update_onoff({1: True, 2: False}.get(value))
+    # HA core entity attributes:
+    _attr_device_class = BinarySensorParser.DeviceClass.PROBLEM
+    _attr_name = "Obstruction"
 
 
-class MLGarageMultipleConfigSwitch(me.MEListChannelMixin, MLSwitch):
+class GarageConfigMixin(ValueParser if TYPE_CHECKING else object):
+    if TYPE_CHECKING:
+
+        type InitArgs = ValueParser.InitArgs
+        type Args = ValueParser.Args
+
+    # Assuming by default we're parsing MultipleConfig
+    # This will be overriden in kwargs when creating entities for Appliance.GarageDoor.Config
+    _INIT_ns = mn.Appliance_GarageDoor_MultipleConfig
+
+    def __init__(self, *args: "*InitArgs", **kwargs: "Unpack[Args]"):
+        key_value_str = str(kwargs["key_value"])  # type: ignore
+        kwargs["entity_key"] = f"config_{key_value_str}"
+        kwargs.setdefault("name", key_value_str)
+        super().__init__(*args, **kwargs)
+        if self.index.value is not None:
+            setattr(
+                self.parent.ns_handlers[mn.Appliance_GarageDoor_State].parsers[
+                    self.index
+                ],  # GarageDoor instance
+                key_value_str,
+                self,
+            )
+
+    async def async_request_value(self, device_value, /):
+        device = self.parent
+        if self.ns is not mn.Appliance_GarageDoor_Config or not (
+            device.descriptor.type.startswith(mc.TYPE_MSG150)
+        ):
+            return await super().async_request_value(device_value)
+
+        # MSG150 config SET requests also carry signalDuration when changing
+        # another setting. The cached value may be missing after going offline.
+        handler = device.ns_handlers[self.ns]
+        signal_duration = handler.parsers.get(mc.KEY_SIGNALDURATION)
+        if signal_duration is None or signal_duration.ns_value is None:
+            await handler.async_get()
+            signal_duration = handler.parsers[mc.KEY_SIGNALDURATION]
+        if signal_duration.ns_value is None:
+            raise ValueError("MSG150 config is missing signalDuration")
+        payload = {mc.KEY_SIGNALDURATION: signal_duration.ns_value}
+        payload.update(self.key_value.payload(device_value))
+        await device.async_request(*self.ns.request_set(payload))
+        self.update_device_value(device_value)
+
+
+class GarageConfigSwitch(GarageConfigMixin, SwitchParser):
     """
     switch entity to manage MSG configuration (buzzer, enable)
     'x channel' through mc.NS_APPLIANCE_GARAGEDOOR_MULTIPLECONFIG
     """
 
-    manager: "Device"
-
-    ns = mn.Appliance_GarageDoor_MultipleConfig
-
-    # HA core entity attributes:
-    entity_category = MLSwitch.EntityCategory.CONFIG
-
-    def __init__(
-        self,
-        manager: "Device",
-        channel,
-        key: str,
-        *,
-        device_value=None,
-        name: str | None = None,
-    ):
-        self.key_value = key
-        super().__init__(
-            manager,
-            channel,
-            f"config_{key}",
-            self.DeviceClass.SWITCH,
-            device_value=device_value,
-            name=name or key,
-        )
+    pass
 
 
-class MLGarageDoorEnableSwitch(MLGarageMultipleConfigSwitch):
+class GarageConfigSwitchMSG150(GarageConfigSwitch):
+    """
+    Config switch for MSG150 values encoded as 1 (on) and 2 (off).
+    """
+
+    _INIT_value_off = 2
+
+
+class GarageEnableSwitch(GarageConfigSwitch):
     """
     Dedicated entity for "doorEnable" config option in mc.NS_APPLIANCE_GARAGEDOOR_MULTIPLECONFIG
     in order to try enable/disable the same channel associated entities in HA too
     when done with the Meross app (#330)
     """
 
-    def __init__(
-        self,
-        manager: "Device",
-        channel,
-        key: str,
-        *,
-        device_value=None,
-    ):
-        super().__init__(
-            manager,
-            channel,
-            key,
-            device_value=device_value,
-        )
-        self._channel_enable(device_value)
+    def __init__(self, *args, **kwargs):
+        GarageConfigSwitch.__init__(self, *args, **kwargs)
+        self.schedule_callback(1, self._check_channel_enable)
 
-    def update_onoff(self, onoff):
-        if self.is_on != onoff:
-            self.is_on = onoff
-            self.flush_state()
-            self._channel_enable(onoff)
+    @override
+    def flush_state(self):
+        super().flush_state()
+        self.schedule_callback(1, self._check_channel_enable)
 
-    def _channel_enable(self, enabled):
+    def _check_channel_enable(self, /):
         """enables/disables all the entities of this channel garageDoor in the
         entity registry"""
-        registry_update_entity = self.manager.api.entity_registry.async_update_entity
-        disabler = er.RegistryEntryDisabler.INTEGRATION
-        for entity in self.manager.entities.values():
-            if (
-                (entity.channel == self.channel)
-                and (entity is not self)
-                and (entry := entity.registry_entry)
+        registry_update_entity = self.parent.parent.entity_registry.async_update_entity
+        disabler = RegistryEntryDisabler.INTEGRATION
+        if self.is_on:
+            for entity_id in (
+                _entry.entity_id
+                for _entity in self.parent.entities_iterable
+                if (_entity.device_info is self.device_info)
+                and (_entity is not self)
+                and (_entry := _entity.registry_entry)
+                and (_entry.disabled_by == disabler)
             ):
-                if enabled:
-                    if entry.disabled_by == disabler:
-                        registry_update_entity(entry.entity_id, disabled_by=None)
-                else:
-                    if not entry.disabled_by:
-                        registry_update_entity(entry.entity_id, disabled_by=disabler)
+                registry_update_entity(entity_id, disabled_by=None)
+        else:
+            for entity_id in (
+                _entry.entity_id
+                for _entity in self.parent.entities_iterable
+                if (_entity.device_info is self.device_info)
+                and (_entity is not self)
+                and (_entry := _entity.registry_entry)
+                and not _entry.disabled_by
+            ):
+                registry_update_entity(entity_id, disabled_by=disabler)
 
 
-class MLGarageConfigMixin(me.MENoChannelMixin):
-    """Preserve the signal duration included in MSG150 app config commands."""
-
-    async def async_request_value(self, device_value, /):
-        manager = self.manager
-        if not manager.descriptor.type.startswith(mc.TYPE_MSG150):
-            return await super().async_request_value(device_value)
-        handler = typing.cast(
-            GarageDoorConfigNamespaceHandler, manager.namespace_handlers[self.ns.name]
-        )
-        signal_duration = handler.number_signalDuration
-        if signal_duration is None or signal_duration.device_value is None:
-            await manager.async_request_ack(*self.ns.request_default)
-            signal_duration = handler.number_signalDuration
-        if signal_duration is None or signal_duration.device_value is None:
-            return None
-        return await manager.async_request_ack(
-            self.ns.name,
-            mc.METHOD_SET,
-            {
-                self.ns.key: {
-                    mc.KEY_SIGNALDURATION: signal_duration.device_value,
-                    self.key_value: device_value,
-                }
-            },
-        )
-
-
-class MLGarageConfigSwitch(MLGarageConfigMixin, MLGarageMultipleConfigSwitch):
-    """
-    switch entity to manage MSG configuration (buzzer)
-    'x device' through mc.NS_APPLIANCE_GARAGEDOOR_CONFIG
-    """
-
-    ns = mn.Appliance_GarageDoor_Config
-
-    def __init__(
-        self, manager: "Device", key: str, payload: dict, *, name: str | None = None
-    ):
-        super().__init__(
-            manager,
-            None,
-            key,
-            device_value=payload[key],
-            name=name,
-        )
-
-
-class MLGarageConfigSwitchMSG150(MLGarageConfigSwitch):
-    """MSG150 config switches encode on/off as 1/2."""
-
-    KEY_TO_NAME_MAP = {
-        mc.KEY_LED: "Opener light",
-        mc.KEY_OBENABLE: "Obstruction reporting",
-        mc.KEY_LOCKREMOTE: "Remote lock",
-    }
-
-    def __init__(self, manager: "Device", key: str, payload: dict):
-        if key == mc.KEY_LED:
-            self.entity_category = None
-        super().__init__(
-            manager,
-            key,
-            {key: {1: True, 2: False}.get(payload[key])},
-            name=self.KEY_TO_NAME_MAP.get(key, key),
-        )
-
-    def update_onoff(self, onoff):
-        super().update_onoff({1: True, 2: False}.get(onoff))
-
-    async def async_turn_off(self, **kwargs):
-        if await self.async_request_value(2):
-            self.update_onoff(2)
-
-
-class MLGarageMultipleConfigNumber(MLConfigNumber):
+class GarageConfigNumber(GarageConfigMixin, NumberParser):
     """
     number entity to manage MSG configuration (open/close timeout and the likes)
     'x channel' through mc.NS_APPLIANCE_GARAGEDOOR_MULTIPLECONFIG
     """
 
-    ns = mn.Appliance_GarageDoor_MultipleConfig
+    # these are ok for almost all config entities (they're mostly durations with
+    # milliseconds device_value)
+    # customize those when needed...
+    _INIT_device_scale = 1000
+    # HA core entity attributes:
+    _attr_device_class = NumberParser.DEVICE_CLASS_DURATION
+    _attr_native_max_value = 60
+    _attr_native_min_value = 1
+    _attr_native_step = 1
 
-    KEY_TO_DEVICE_CLASS_MAP = {
-        mc.KEY_SIGNALDURATION: (MLConfigNumber.DEVICE_CLASS_DURATION, 1000),
-        mc.KEY_BUZZERDELAYTIME: (MLConfigNumber.DEVICE_CLASS_DURATION, 1000),
-        mc.KEY_SIGNALCLOSE: (MLConfigNumber.DEVICE_CLASS_DURATION, 1000),
-        mc.KEY_SIGNALOPEN: (MLConfigNumber.DEVICE_CLASS_DURATION, 1000),
-        mc.KEY_DOORCLOSEDURATION: (MLConfigNumber.DEVICE_CLASS_DURATION, 1000),
-        mc.KEY_DOOROPENDURATION: (MLConfigNumber.DEVICE_CLASS_DURATION, 1000),
+
+class _DurationHelper:
+    """
+    GarageDoor helper class to manage the automatic instantiation of number entities for
+    doorOpenDuration/doorCloseDuration should they be missing in MultipleConfig (legacy fw) and eventually
+    update the related attribute(s) in GarageDoor.
+    We'll use a fallback approach based on:
+    - if MultipleConfig carries doorOpenDuration/doorCloseDuration keys this will not be invoked since
+    the correct entities will be automatically installed (overwriting the initial _DurationHelper instance)
+    - if MultipleConfig does not carry doorOpenDuration/doorCloseDuration keys, we check for signalOpen/signalClose
+    entities (which are expected to carry the same values in legacy fw) and we use them.
+    - if no MultipleConfig and/or no previous entity matches then inspect *.Config entities
+    (they'll be used for all the GarageDoor channels as 'shared' configuration)
+    - finally, if not any option available, install an emulated number entity with a reasonable default value and use it.
+    """
+
+    if TYPE_CHECKING:
+        garage_door: Final["GarageDoor"]
+        key: Final[str]
+
+    __slots__ = ("garage_door", "key")
+
+    def __init__(self, garage_door: "GarageDoor", key: str):
+        self.garage_door = garage_door
+        self.key = key
+
+    @property
+    def native_value(self):
+        # Invoked only once (per key) since it'll also install a definitive
+        # number entity
+        gd = self.garage_door
+        number: "NumberEntity"
+        try:
+            matching_key = {
+                mc.KEY_DOORCLOSEDURATION: mc.KEY_SIGNALCLOSE,
+                mc.KEY_DOOROPENDURATION: mc.KEY_SIGNALOPEN,
+            }[self.key]
+            number = gd.parent.ns_handlers[mn.Appliance_GarageDoor_MultipleConfig].parsers[gd.index].parsers[matching_key]  # type: ignore
+        except KeyError:
+            try:
+                # When GarageDoor.MultipleConfig is not supported we try to use the 'eventually' installed
+                # config entities from GarageDoor.Config (legacy fw). This is to avoid installing emulated
+                # entities when the device natively supports this configuration.
+                # We check if ns GarageConfig already installed a common number entity for this config key
+                # (it should do if MultipleConfig is supported and the key is present in the payload)
+                number = gd.parent.ns_handlers[mn.Appliance_GarageDoor_Config].parsers[self.key]  # type: ignore
+            except KeyError:
+                number = EmulatedNumber(
+                    gd,
+                    entity_key=f"config_{self.key}",
+                    native_value=gd._transition_duration,
+                    name=self.key,
+                    device_class=EmulatedNumber.DEVICE_CLASS_DURATION,
+                    native_max_value=60,
+                    native_min_value=1,
+                    native_step=1,
+                )
+        setattr(gd, self.key, number)
+        return number.native_value
+
+
+class GarageDoorMultipleConfig(MappingParser):
+
+    _INIT_parser_defs = {
+        mc.KEY_BUZZERENABLE: GarageConfigSwitch.DEF(),
+        mc.KEY_DOORENABLE: GarageEnableSwitch.DEF(),
+        mc.KEY_SIGNALDURATION: GarageConfigNumber.DEF(
+            native_step=0.1,
+            native_min_value=0.1,
+        ),
+        mc.KEY_SIGNALCLOSE: GarageConfigNumber.DEF(),
+        mc.KEY_SIGNALOPEN: GarageConfigNumber.DEF(),
+        mc.KEY_DOORCLOSEDURATION: GarageConfigNumber.DEF(),
+        mc.KEY_DOOROPENDURATION: GarageConfigNumber.DEF(),
     }
 
-    # HA core entity attributes:
-    # these are ok for open/close durations
-    # customize those when needed...
-    native_max_value = 60
-    native_min_value = 1
-    native_step = 1
 
-    def __init__(
-        self,
-        manager: "Device",
-        channel,
-        key: str,
-        **kwargs: "Unpack[MLConfigNumber.Args]",
+class GarageDoorConfig(MappingParserHandler):
+
+    PARAM_LIGHT_UPDATE_PERIOD = 10
+    """local polling period for MSG150 opener light status"""
+
+    _INIT_parser_defs = {
+        key: GarageDoorMultipleConfig._INIT_parser_defs[key]
+        for key in (
+            mc.KEY_BUZZERENABLE,
+            mc.KEY_SIGNALDURATION,
+            mc.KEY_DOORCLOSEDURATION,
+            mc.KEY_DOOROPENDURATION,
+        )
+    }
+
+    @classmethod
+    @override
+    def namespace_init(
+        cls,
+        ns: mn.Namespace,
+        device: "Device",
+        /,
+        **kwargs: "Unpack[NamespaceHandler.Args]",
     ):
-        self.key_value = key
-        kwargs["name"] = key
-        device_class, kwargs["device_scale"] = (
-            MLGarageMultipleConfigNumber.KEY_TO_DEVICE_CLASS_MAP.get(key, (None, 1))
-        )
-        super().__init__(
-            manager,
-            channel,
-            f"config_{key}",
-            device_class,
-            **kwargs,
-        )
+        handler = super().namespace_init(ns, device, **kwargs)
+        if device.descriptor.type.startswith(mc.TYPE_MSG150):
+            handler.parser_defs = {
+                **handler.parser_defs,
+                mc.KEY_LED: GarageConfigSwitchMSG150.DEF(
+                    name="Opener light", entity_category=None
+                ),
+                mc.KEY_OBENABLE: GarageConfigSwitchMSG150.DEF(
+                    name="Obstruction reporting"
+                ),
+                mc.KEY_LOCKREMOTE: GarageConfigSwitchMSG150.DEF(name="Remote lock"),
+                mc.KEY_BUZZERDELAYTIME: GarageConfigNumber.DEF(),
+            }
+            # FW 7.1.8 does not PUSH Config updates for light changes made by
+            # motion or the wall panel. Cloud polling keeps the config default.
+            handler.polling_period = cls.PARAM_LIGHT_UPDATE_PERIOD
+        return handler
+
+    def _handle(self, message: "MerossMessage", /):
+        handler = super()._handle
+        handler(message)
+        # mc.KEY_DOOROPENDURATION and mc.KEY_DOORCLOSEDURATION config keys have been
+        # removed in recent firmwares (migrated to MultipleConfig x channel #82).
+        # We keep implementing emulated entities in case for legacy firmwares.
+        for gd in self.parent.ns_handlers[
+            mn.Appliance_GarageDoor_State
+        ].parsers.values():
+            # in case MULTIPLECONFIG is supported
+            # this code does nothing since everything should already be in place.
+            # This is just to trigger the _DurationHelper in case it's installed
+            # and install the related entities in GarageDoor if not already there.
+            for key in (mc.KEY_DOOROPENDURATION, mc.KEY_DOORCLOSEDURATION):
+                getattr(gd, key).native_value
+        # Current method is only executed once to detect mc.KEY_DOOROPENDURATION, mc.KEY_DOORCLOSEDURATION.
+        # After this, we install the base class method as handler so to skip repeating checks.
+        self.handler = handler
 
 
-class MLGarageConfigNumber(MLGarageConfigMixin, MLGarageMultipleConfigNumber):
-    """
-    number entity to manage MSG configuration (open/close timeout and the likes)
-    'x device' through mc.NS_APPLIANCE_GARAGEDOOR_CONFIG
-    """
+class GarageDoor(Cover.RestoreEntity, Cover):
 
-    ns = mn.Appliance_GarageDoor_Config
+    if TYPE_CHECKING:
 
-    def __init__(self, manager: "Device", key: str, payload: dict):
-        super().__init__(manager, None, key, device_value=payload[key])
+        ENTITY_DEFS: dict[str, type[GarageConfigMixin]]
 
+        binary_sensor_timeout: GarageTimeoutBinarySensor
+        binary_sensor_obstruction: GarageObstructionBinarySensor | None
+        doorEnable: GarageEnableSwitch
+        doorCloseDuration: NumberEntity | _DurationHelper
+        doorOpenDuration: NumberEntity | _DurationHelper
 
-class MLGarageEmulatedConfigNumber(MLEmulatedNumber):
-    """
-    number entity to manage MSG configuration (open/close timeout)
-    'x channel' when mc.NS_APPLIANCE_GARAGEDOOR_MULTIPLECONFIG is unavailable
-    and the mc.NS_APPLIANCE_GARAGEDOOR_CONFIG too does not carry open/close
-    timeouts (this happens particularly on fw 3.2.7 as per #338).
-    This entity will just provide an 'HA only' storage for these parameters
-    """
-
-    # HA core entity attributes:
-    native_max_value = 60
-    native_min_value = 1
-    native_step = 1
-
-    def __init__(self, garage: "MLGarage", key: str):
-        super().__init__(
-            garage.manager,
-            garage.channel,
-            f"config_{key}",
-            MLEmulatedNumber.DEVICE_CLASS_DURATION,
-            device_value=garage._transition_duration,
-            name=key,
-        )
-
-
-class MLGarage(MLCover):
-
-    ns = mn.Appliance_GarageDoor_State
-
-    # garagedoor extra attributes
+    PARAM_TRANSITION_MAXDURATION = 60
+    PARAM_TRANSITION_MINDURATION = 10
     ATTR_TRANSITION_DURATION = "transition_duration"
     ATTR_LAST_TRIGGER_SOURCE = "last_trigger_source"
     ATTR_LAST_TRIGGER_SOURCE_RAW = "last_trigger_source_raw"
@@ -342,337 +367,261 @@ class MLGarage(MLCover):
         "DevicePhysical": "Remote",
     }
 
-    # these keys in Appliance.GarageDoor.MultipleConfig are to be ignored
-    CONFIG_KEY_EXCLUDED = (mc.KEY_CHANNEL, mc.KEY_TIMESTAMP, mc.KEY_TIMESTAMPMS)
-    # maps keys from Appliance.GarageDoor.MultipleConfig to
-    # dedicated entity types (if any) else create a MLGarageMultipleConfigNumber
-    CONFIG_KEY_TO_ENTITY_MAP: dict[str, type[MLGarageMultipleConfigSwitch]] = {
-        mc.KEY_BUZZERENABLE: MLGarageMultipleConfigSwitch,
-        mc.KEY_DOORENABLE: MLGarageDoorEnableSwitch,
-    }
-
-    binary_sensor_timeout: MLGarageTimeoutBinarySensor
-    binary_sensor_obstruction: MLGarageObstructionBinarySensor | None
-    number_close_timeout: MLNumber | None
-    number_open_timeout: MLNumber | None
-
     # HA core entity attributes:
-    supported_features: MLCover.EntityFeature = (
-        MLCover.EntityFeature.OPEN | MLCover.EntityFeature.CLOSE
-    )
-
-    _state_request: "mt.MerossRequestType"
+    _attr_device_class = Cover.DeviceClass.GARAGE
+    _attr_supported_features = Cover.EntityFeature.OPEN | Cover.EntityFeature.CLOSE
 
     __slots__ = (
         "_config",
-        "_state_request",
         "_transition_duration",
         "_transition_start",
         "_transition_timeout_retry",
         "_ha_command_context",
+        "_ha_command_deadline",
         "_ha_command_target",
-        "_ha_command_time",
         "_ha_command_user",
+        "_trigger_context",
         "binary_sensor_timeout",
         "binary_sensor_obstruction",
-        "number_close_timeout",
-        "number_open_timeout",
+        *GarageDoorMultipleConfig._INIT_parser_defs.keys(),
     )
 
-    def __init__(self, manager: "Device", channel: object):
-        self._config = {}
+    def __init__(self, id, device: "Device", /, **kwargs: "Unpack[Cover.Args]"):
         self._transition_duration = (
-            PARAM_GARAGEDOOR_TRANSITION_MAXDURATION
-            + PARAM_GARAGEDOOR_TRANSITION_MINDURATION
+            self.PARAM_TRANSITION_MAXDURATION + self.PARAM_TRANSITION_MINDURATION
         ) / 2
         self._transition_start = 0.0
         self._transition_timeout_retry = False
         self._ha_command_context = None
+        self._ha_command_deadline = 0.0
         self._ha_command_target = None
-        self._ha_command_time = 0.0
         self._ha_command_user = None
+        self._trigger_context = None
         self.extra_state_attributes = {
             self.ATTR_TRANSITION_DURATION: self._transition_duration
         }
-        super().__init__(manager, channel, MLCover.DeviceClass.GARAGE)
-        if channel or manager.descriptor.type.startswith(mc.TYPE_MSG150):
-            self._state_request = (
-                mn.Appliance_GarageDoor_State.name,
-                mc.METHOD_GET,
-                {
-                    mn.Appliance_GarageDoor_State.key: {
-                        mn.Appliance_GarageDoor_State.key_channel: channel
-                    }
-                },
-            )
-        else:
-            self._state_request = mn.Appliance_GarageDoor_State.request_default
-        ability = manager.descriptor.ability
-        manager.register_parser_entity(self)
-        manager.register_togglex_channel(self)
-        self.binary_sensor_timeout = MLGarageTimeoutBinarySensor(self)
+        Cover.__init__(self, id, device, **kwargs)
+        self.binary_sensor_timeout = GarageTimeoutBinarySensor(self)
         self.binary_sensor_obstruction = None
-        if mn.Appliance_GarageDoor_MultipleConfig.name in ability:
-            # historically, when MultipleConfig appeared, these used to be
-            # the available timeouts while recent fw (4.2.8) shows presence
-            # of more 'natural' doorOpenDuration/doorCloseDuration keys.
-            # We'll then override this initial guessing when we _parse_config
-            # should those new keys appear
-            self.number_close_timeout = MLGarageMultipleConfigNumber(
-                manager, channel, mc.KEY_SIGNALCLOSE
-            )
-            self.number_open_timeout = MLGarageMultipleConfigNumber(
-                manager, channel, mc.KEY_SIGNALOPEN
-            )
-            manager.register_parser(self, mn.Appliance_GarageDoor_MultipleConfig)
-        else:
-            self.number_close_timeout = None
-            self.number_open_timeout = None
-
-    # interface: MLEntity
-    async def async_shutdown(self):
-        await super().async_shutdown()
-        self.binary_sensor_timeout = None  # type: ignore
-        self.binary_sensor_obstruction = None
-        self.number_close_timeout = None
-        self.number_open_timeout = None
+        # garage run timeouts config availability is rather articulated across different fw.
+        # This approach allows to have dynamic entities that adapt to the actual device capabilities
+        # while still providing a fallback solution to cover the cases where the
+        # device does not report these configuration options at all.
+        self.doorCloseDuration = _DurationHelper(self, mc.KEY_DOORCLOSEDURATION)
+        self.doorOpenDuration = _DurationHelper(self, mc.KEY_DOOROPENDURATION)
 
     async def async_added_to_hass(self):
-        await super().async_added_to_hass()
-        """
-        we're trying to recover the '_transition_duration' from previous state
-        """
         with self.exception_warning("restoring previous state"):
-            if last_state := await self.get_last_state_available():
-                _attr = last_state.attributes
-                if self.ATTR_TRANSITION_DURATION in _attr:
-                    # restore anyway besides PARAM_RESTORESTATE_TIMEOUT
-                    # since this is no harm and unlikely to change
-                    # better than defaulting to a pseudo-random value
-                    self._transition_duration = _attr[self.ATTR_TRANSITION_DURATION]
+            if restored_state := self._async_get_restored_data():
+                try:
+                    # to restore previously estimated transition duration
+                    self._transition_duration = restored_state.state.attributes[
+                        self.ATTR_TRANSITION_DURATION
+                    ]
                     self.extra_state_attributes[self.ATTR_TRANSITION_DURATION] = (
                         self._transition_duration
                     )
-
-    def set_unavailable(self):
-        self._config = {}
-        super().set_unavailable()
+                except KeyError:
+                    pass
+        await Cover.async_added_to_hass(self)
 
     # interface: cover.CoverEntity
     async def async_open_cover(self, **kwargs):
-        await self._async_capture_command_user()
+        await self._async_capture_command_context()
         await self.async_request_position(1)
 
     async def async_close_cover(self, **kwargs):
-        await self._async_capture_command_user()
+        await self._async_capture_command_context()
         await self.async_request_position(0)
 
-    async def _async_capture_command_user(self):
-        """Capture the HA service context and its user for the next transition."""
+    async def _async_capture_command_context(self):
+        if not self.parent.descriptor.type.startswith(mc.TYPE_MSG150):
+            return
+        self._ha_command_target = None
         self._ha_command_context = self._context
         self._ha_command_user = None
-        if (
-            self._context is not None
-            and self._context.user_id
-            and self.hass is not None
-        ):
+        if self._context is not None and self._context.user_id:
             try:
                 if user := await self.hass.auth.async_get_user(self._context.user_id):
                     self._ha_command_user = user.name
             except Exception:
-                # User attribution is optional and must not block the door command.
+                # A failed user lookup should still allow the door command.
                 pass
 
     # interface: self
-    async def async_request_position(self, open_request: int):
-        manager = self.manager
-        is_msg150 = manager.descriptor.type.startswith(mc.TYPE_MSG150)
-        state = {mc.KEY_CHANNEL: self.channel, mc.KEY_OPEN: open_request}
+    async def async_request_position(self, open_request: int, /):
+        self._transition_cancel()
+        is_msg150 = self.parent.descriptor.type.startswith(mc.TYPE_MSG150)
+        payload = {mc.KEY_OPEN: open_request}
         if is_msg150:
-            state[mc.KEY_UUID] = manager.id
-        if response := await manager.async_request_ack(
-            self.ns.name,
-            mc.METHOD_SET,
-            {self.ns.key: state},
-        ):
-            """
-            example (historical) payload in SETACK:
-            {"state": {"channel": 0, "open": 0, "lmTime": 0, "execute": 1}}
-            "open" reports the current state and not the command
-            "execute" represents command ack (I guess: never seen this == 0)
-            Beware: if the garage is 'closed' and we send a 'close' "execute" will
-            be replied as "1" and the garage will stay closed
-            Update (2023-10-29): the trace in issue #272 shows "execute" == 0 when
-            the command is not executed because already opened (maybe fw is smarter now)
-            Update (2024-01-02): issue #361 points to the fact the payload is a list and
-            so it looks that even garageDoors are (fully) moving to a 'channelized' struct
-            {"state": [{"channel": 0, "open": 0, "lmTime": 0, "execute": 1}]}
-            """
-            self._transition_cancel()
-            try:
-                p_state = response[mc.KEY_PAYLOAD][mc.KEY_STATE]
-                if isinstance(p_state, list):
-                    # we eventually expect a 1 item list with our channel of course
-                    p_state = p_state[0]
-                if is_msg150:
-                    # FW 7.1.8 acknowledges closing with open=0 before its
-                    # closed-state PUSH. Only GET/PUSH/digest are state evidence;
-                    # use our last observed state to track the accepted command.
-                    _open = None if self.is_closed is None else not self.is_closed
-                else:
-                    _open = p_state[mc.KEY_OPEN]
-                    self.is_closed = not _open
-                if p_state.get(mc.KEY_EXECUTE) and open_request != _open:
-                    self._transition_timeout_retry = False
-                    self._ha_command_target = bool(open_request)
-                    self._ha_command_time = time()
-                    self._transition_start = manager.lastresponse
-                    if open_request:
-                        self.is_closing = False
-                        self.is_opening = True
-                        try:
-                            timeout = self.number_open_timeout.native_value  # type: ignore
-                        except AttributeError:
-                            # this happens (once) when we don't have MULTIPLECONFIG ns support
-                            # we'll then try use the 'x device' CONFIG or (since it could be missing)
-                            # just build an emulated config entity
-                            self.number_open_timeout = manager.entities.get(
-                                f"config_{mc.KEY_DOOROPENDURATION}"
-                            ) or MLGarageEmulatedConfigNumber(  # type: ignore
-                                self, mc.KEY_DOOROPENDURATION
-                            )
-                            timeout = self.number_open_timeout.native_value  # type: ignore
-                    else:
-                        self.is_closing = True
-                        self.is_opening = False
-                        try:
-                            timeout = self.number_close_timeout.native_value  # type: ignore
-                        except AttributeError:
-                            # this happens (once) when we don't have MULTIPLECONFIG ns support
-                            # we'll then try use the 'x device' CONFIG or (since it could be missing)
-                            # just build an emulated config entity
-                            self.number_close_timeout = manager.entities.get(
-                                f"config_{mc.KEY_DOORCLOSEDURATION}"
-                            ) or MLGarageEmulatedConfigNumber(  # type: ignore
-                                self, mc.KEY_DOORCLOSEDURATION
-                            )
-                            timeout = self.number_close_timeout.native_value  # type: ignore
+            payload[mc.KEY_UUID] = self.parent.id
+        response = await self.async_request_payload(payload)
+        """
+        example (historical) payload in SETACK:
+        {"state": {"channel": 0, "open": 0, "lmTime": 0, "execute": 1}}
+        "open" reports the current state and not the command
+        "execute" represents command ack (I guess: never seen this == 0)
+        Beware: if the garage is 'closed' and we send a 'close' "execute" will
+        be replied as "1" and the garage will stay closed
+        Update (2023-10-29): the trace in issue #272 shows "execute" == 0 when
+        the command is not executed because already opened (maybe fw is smarter now)
+        Update (2024-01-02): issue #361 points to the fact the payload is a list and
+        so it looks that even garageDoors are (fully) moving to a 'channelized' struct
+        {"state": [{"channel": 0, "open": 0, "lmTime": 0, "execute": 1}]}
+        Update: msg200 fw 4.2.8 replies with the state of all of the channels
+        followed by a scalar 'execute' flag:
+        {"state": [{"channel": 1, "open": 0, ...}, {"channel": 2, ...}, ..., 1]}
+        """
+        self._transition_cancel()
 
-                    timeout = timeout or self._transition_duration
-                    if not open_request:
-                        timeout += self._get_close_delay()
-                    self._transition_unsub = manager.schedule_async_callback(
-                        0.9, self._async_transition_callback
-                    )
-                    # check the timeout after expected to account
-                    # for delays in communication
-                    self._transition_end_unsub = manager.schedule_async_callback(
-                        timeout,
-                        self._async_transition_end_callback,
-                    )
-
-                self.flush_state()
-
-            except Exception as exception:
-                self.log_exception(
+        p_state = response.payload[mc.KEY_STATE]
+        if type(p_state) is list:
+            p_state = self._get_channel_state(p_state)
+            if p_state is None:
+                self.log(
                     self.WARNING,
-                    exception,
-                    "async_request_position (payload:%s)",
-                    str(response[mc.KEY_PAYLOAD]),
+                    "Missing channel state in response payload: %s",
+                    str(response.payload),
+                    timeout=14400,
                 )
-
-    def _parse_state(self, payload: dict):
-        """
-        {
-            "channel": 0,
-            "doorEnable": 1, # appeared on msg200 fw:4.2.8
-            "open": 1,
-            "lmTime": 0
-        }
-        """
-        if (mc.KEY_DOORENABLE in payload) and (
-            self._config.get(mc.KEY_DOORENABLE) != payload[mc.KEY_DOORENABLE]
-        ):
-            self._parse_multipleConfig({mc.KEY_DOORENABLE: payload[mc.KEY_DOORENABLE]})
-
-        if mc.KEY_OBSTRUCTION in payload:
-            if self.binary_sensor_obstruction is None:
-                self.binary_sensor_obstruction = MLGarageObstructionBinarySensor(self)
-            self.binary_sensor_obstruction.update_obstruction(
-                payload[mc.KEY_OBSTRUCTION]
+                self.flush_state()
+                return
+        if is_msg150:
+            # MSG150 echoes the target in SETACK before movement finishes.
+            # The position is only confirmed by a GET, PUSH or digest update.
+            _open = None if self.is_closed is None else not self.is_closed
+        else:
+            _open = p_state[mc.KEY_OPEN]
+            self.is_closed = not _open
+        if p_state.get(mc.KEY_EXECUTE) and open_request != _open:
+            device = self.parent
+            self._transition_start = device.last_rx_epoch
+            if open_request:
+                self.is_closing = False
+                self.is_opening = True
+                timeout = self.doorOpenDuration.native_value
+            else:
+                self.is_closing = True
+                self.is_opening = False
+                timeout = self.doorCloseDuration.native_value
+            timeout = timeout or self._transition_duration
+            if not open_request:
+                timeout += self._get_close_delay()
+            if is_msg150:
+                self._ha_command_target = bool(open_request)
+                self._ha_command_deadline = self.time() + timeout + 5
+            self.schedule_callback(0.9, self._transition_callback)
+            # check the timeout after expected to account
+            # for delays in communication
+            self.schedule_callback(
+                timeout,
+                self._async_transition_end_callback,
             )
 
-        is_closed = not payload[mc.KEY_OPEN]
-        ha_command_target = getattr(self, "_ha_command_target", None)
-        ha_command = (
-            ha_command_target is not None
-            and ha_command_target == (not is_closed)
-            and time() - self._ha_command_time < 60
-        )
+        self.flush_state()
+
+    def _get_channel_state(self, p_state: list, /) -> "dict | None":
+        """Extracts our channel state from a list payload in the SETACK. This also
+        merges a trailing scalar 'execute' flag (msg200 fw 4.2.8) in the result."""
+        channel = self.index.value
+        p_channel_state = None
+        p_execute = None
+        for p in p_state:
+            if type(p) is dict:
+                if p.get(mc.KEY_CHANNEL) == channel:
+                    p_channel_state = p
+            elif type(p) is int:
+                p_execute = p
+        if p_channel_state is None:
+            return None
+        if (p_execute is not None) and (mc.KEY_EXECUTE not in p_channel_state):
+            p_channel_state = p_channel_state | {mc.KEY_EXECUTE: p_execute}
+        return p_channel_state
+
+    @override
+    def __call__(self, payload: "mt.garagedoor.State", /):
+        try:
+            # appeared on msg200 fw:4.2.8
+            self.doorEnable.update_device_value(payload[mc.KEY_DOORENABLE])  # type: ignore
+        except (AttributeError, KeyError):
+            pass
+
         attributes_changed = False
         source_label = None
-        if source := (
-            "Home Assistant" if ha_command else payload.get(mc.KEY_TRIGGERSRC)
-        ):
-            source_label = (
-                f"Home Assistant ({self._ha_command_user})"
-                if ha_command and self._ha_command_user
-                else (
-                    "Home Assistant"
-                    if ha_command
-                    else self.TRIGGER_SOURCE_MAP.get(source, "Unknown")
-                )
-            )
-            # This key is forwarded from PUSH headers by the state handler.
-            # GET responses can echo the polling client's source, so they must
-            # not replace the last source reported by a device notification.
-            if (
-                self.extra_state_attributes.get(self.ATTR_LAST_TRIGGER_SOURCE_RAW)
-                != source
-                or self.extra_state_attributes.get(self.ATTR_LAST_TRIGGER_SOURCE)
-                != source_label
-            ):
-                self.extra_state_attributes[self.ATTR_LAST_TRIGGER_SOURCE_RAW] = source
-                self.extra_state_attributes[self.ATTR_LAST_TRIGGER_SOURCE] = (
-                    source_label
-                )
-                attributes_changed = True
-        for key in (mc.KEY_OBSTRUCTION, mc.KEY_OBLMTIME, mc.KEY_SIGNALVALID):
-            if key in payload and self.extra_state_attributes.get(key) != payload[key]:
-                self.extra_state_attributes[key] = payload[key]
-                attributes_changed = True
+        ha_command = False
+        if self.parent.descriptor.type.startswith(mc.TYPE_MSG150):
+            if mc.KEY_OBSTRUCTION in payload:
+                if self.binary_sensor_obstruction is None:
+                    self.binary_sensor_obstruction = GarageObstructionBinarySensor(
+                        self, ns=self.ns, ns_value=payload[mc.KEY_OBSTRUCTION]
+                    )
+                else:
+                    self.binary_sensor_obstruction.update_device_value(
+                        payload[mc.KEY_OBSTRUCTION]
+                    )
+            for key in (mc.KEY_OBSTRUCTION, mc.KEY_OBLMTIME, mc.KEY_SIGNALVALID):
+                if (
+                    key in payload
+                    and self.extra_state_attributes.get(key) != payload[key]
+                ):
+                    self.extra_state_attributes[key] = payload[key]
+                    attributes_changed = True
 
+            source = payload.get(mc.KEY_TRIGGERSRC)
+            ha_command = (
+                self._ha_command_target is not None
+                and self._ha_command_target == bool(payload[mc.KEY_OPEN])
+                and self.time() <= self._ha_command_deadline
+                and source in (None, "DevicePysical", "DevicePhysical")
+            )
+            if ha_command:
+                source = "Home Assistant"
+                source_label = (
+                    f"Home Assistant ({self._ha_command_user})"
+                    if self._ha_command_user
+                    else source
+                )
+            elif source:
+                source_label = self.TRIGGER_SOURCE_MAP.get(source)
+            if source:
+                for key, value in (
+                    (self.ATTR_LAST_TRIGGER_SOURCE_RAW, source),
+                    (self.ATTR_LAST_TRIGGER_SOURCE, source_label or "Unknown"),
+                ):
+                    if self.extra_state_attributes.get(key) != value:
+                        self.extra_state_attributes[key] = value
+                        attributes_changed = True
+
+        is_closed = not payload[mc.KEY_OPEN]
         if self.is_closed == is_closed:
             if attributes_changed:
                 self.flush_state()
-            if self._transition_start and not self._transition_unsub:
-                # keep monitoring the transition in less than 1 sec
-                self._transition_unsub = self.manager.schedule_async_callback(
-                    0.9, self._async_transition_callback
-                )
+            if self._transition_start:
+                # keep monitoring the transition
+                self.schedule_callback(0.9, self._transition_callback)
             return
 
         # door open state changed
-        if ha_command:
+        if self.parent.descriptor.type.startswith(mc.TYPE_MSG150):
+            if source_label and self.hass_connected:
+                parent_context = self._ha_command_context if ha_command else None
+                context = Context(
+                    user_id=parent_context.user_id if parent_context else None,
+                    parent_id=parent_context.id if parent_context else None,
+                )
+                self.hass.bus.async_fire(
+                    EVENT_GARAGEDOOR_TRIGGER,
+                    {"source": source_label},
+                    context=context,
+                )
+                self.async_set_context(context)
+                self._trigger_context = context
+            elif self.hass_connected:
+                # A recent physical trigger could still be in HA's context
+                # window when an operation with an unknown source arrives.
+                self.async_set_context(Context())
+                self._trigger_context = None
             self._ha_command_target = None
-        if (
-            source_label
-            and source_label != "Unknown"
-            and self.manager.descriptor.type.startswith(mc.TYPE_MSG150)
-            and getattr(self, "hass_connected", False)
-        ):
-            parent_context = self._ha_command_context if ha_command else None
-            context = Context(
-                user_id=parent_context.user_id if parent_context else None,
-                parent_id=parent_context.id if parent_context else None,
-            )
-            self.hass.bus.async_fire(
-                EVENT_GARAGEDOOR_TRIGGER,
-                {"source": source_label},
-                context=context,
-            )
-            self.async_set_context(context)
-        if ha_command:
             self._ha_command_context = None
             self._ha_command_user = None
         if self._transition_start:
@@ -687,7 +636,7 @@ class MLGarage(MLCover):
             # state switched to 'closed' so we're likely going to measure in exceed of real transition duration
             if is_closed:
                 transition_duration = (
-                    self.manager.lastresponse
+                    self.parent.last_rx_epoch
                     - self._transition_start
                     - self._get_close_delay()
                 )
@@ -697,303 +646,129 @@ class MLGarage(MLCover):
                 )
                 self._transition_cancel()
             self.binary_sensor_timeout.update_ok(is_closed)
+        elif self.binary_sensor_timeout.is_on and (
+            self.binary_sensor_timeout.extra_state_attributes.get(
+                GarageTimeoutBinarySensor.ATTR_TRANSITION_TARGET
+            )
+            == (Cover.CoverState.CLOSED if is_closed else Cover.CoverState.OPEN)
+        ):
+            # A previous transition timed out but the door has now reached the
+            # target it missed (moved by the wall button, a remote or the app):
+            # clear the 'problem' instead of keeping it latched until the next
+            # transition commanded from HA.
+            self.binary_sensor_timeout.update_ok(is_closed)
 
         self.is_closed = is_closed
         self.flush_state()
 
-    def _parse_multipleConfig(self, payload: dict):
-        """
-        {
-          "channel": 1,
-          "doorEnable": 1,
-          "timestamp": 0,
-          "timestampMs": 0,
-          "doorCloseDuration": 15000, # appeared on msg200 fw:4.2.8
-          "doorOpenDuration": 15000, # appeared on msg200 fw:4.2.8
-          "signalClose": 3000,
-          "signalOpen": 3000,
-          "buzzerEnable": 0
-        },
-        """
-        entities = self.manager.entities
-        entity_id_prefix = f"{self.channel}_config_"
-        for key, value in payload.items():
-            if key in MLGarage.CONFIG_KEY_EXCLUDED or (self._config.get(key) == value):
-                continue
-            try:
-                try:
-                    entity = entities[f"{entity_id_prefix}{key}"]
-                except KeyError:
-                    entity_class = MLGarage.CONFIG_KEY_TO_ENTITY_MAP.get(
-                        key, MLGarageMultipleConfigNumber
-                    )
-                    entity = entity_class(
-                        self.manager, self.channel, key, device_value=value
-                    )
-                    if key == mc.KEY_DOORCLOSEDURATION:
-                        self.number_close_timeout = entity  # type: ignore
-                    elif key == mc.KEY_DOOROPENDURATION:
-                        self.number_open_timeout = entity  # type: ignore
-                    continue
-                entity._parse(payload)
-                self._config[key] = value
-            except Exception as exception:
-                self.log_exception(
-                    self.WARNING,
-                    exception,
-                    "_parse_config (payload=%s)",
-                    str(self.manager.loggable_dict(payload)),
-                )
-
-    def _parse_togglex(self, payload: dict):
-        """
-        MSG100 exposes a 'togglex' interface so my code interprets that as a switch state
-        Here we'll intercept that behaviour and right now the guess is:
-        The toggle state represents the contact of the garagedoor which is likely a short
-        pulse so we'll use it to guess state transitions in our cover (disabled this until further knowledge)
-        """
-        pass
-
-    def _transition_cancel(self):
+    def _transition_cancel(self, /):
         self.is_closing = False
         self.is_opening = False
         self._transition_start = 0.0
         self._transition_timeout_retry = False
-        super()._transition_cancel()
+        self._trigger_context = None
+        Cover._transition_cancel(self)
 
-    async def _async_transition_callback(self):
-        self._transition_unsub = None
-        manager = self.manager
-        if manager.curr_protocol is CONF_PROTOCOL_HTTP and not manager._mqtt_active:
-            await manager.async_http_request(*self._state_request)
+    @override
+    def _transition_callback(self, /):
+        device = self.parent
+        if device.transport is Transport.HTTP and not (
+            device.mqtt and device.mqtt.is_connected
+        ):
+            self.handler_ns.schedule_get(self.index)
 
-    async def _async_transition_end_callback(self):
+    @override
+    async def _async_transition_end_callback(self, /):
         """
         checks the transition did finish as per the timeout(s)
         """
-        self._transition_end_unsub = None
         was_closing = self.is_closing
+        transition_start = self._transition_start
+        if self._trigger_context is not None:
+            # Opening can outlast HA's five-second entity context window.
+            self.async_set_context(self._trigger_context)
         if was_closing:
-            # when closing we expect this callback not to be called since
-            # the transition should be terminated by '_parse_state' provided it gets
-            # called on time (on polling this is not guaranteed).
+            # When closing we expect this callback not to be called since
+            # the transition should be terminated by our parser callback,
+            # provided it gets called on time (on polling this is not guaranteed).
             # If we're here, we still havent received a proper 'physical close'
             # because our configured closeduration is too short
             # or the garage didnt close at all
             if not self._transition_timeout_retry and self._transition_duration < (
-                time() - self._transition_start
+                self.time() - transition_start
             ):
                 self._update_transition_duration(self._transition_duration + 1)
 
         self.is_closing = False
         self.is_opening = False
         self._transition_start = 0.0
+        self.flush_state()
 
         if was_closing != self.is_closed:
             # looks like on MQTT we don't receive a PUSHed state update? (#415)
-            if await self.manager.async_request_ack(*self._state_request):
+            try:
+                await self.handler_ns.async_get(self.index)
                 # the request/response parse already flushed the state
                 if was_closing == self.is_closed:
                     self.binary_sensor_timeout.update_ok(was_closing)
                 else:
-                    if (
-                        self.manager.descriptor.type.startswith(mc.TYPE_MSG150)
-                        and not self._transition_timeout_retry
-                    ):
-                        self._transition_timeout_retry = True
-                        self._transition_start = time()
-                        self.is_closing = was_closing
-                        self.is_opening = not was_closing
-                        self._transition_end_unsub = (
-                            self.manager.schedule_async_callback(
-                                5, self._async_transition_end_callback
-                            )
-                        )
-                        return
-                    self.binary_sensor_timeout.update_timeout(was_closing)
-            else:
-                if (
-                    self.manager.descriptor.type.startswith(mc.TYPE_MSG150)
-                    and not self._transition_timeout_retry
-                ):
-                    self._transition_timeout_retry = True
-                    self._transition_start = time()
-                    self.is_closing = was_closing
-                    self.is_opening = not was_closing
-                    self._transition_end_unsub = self.manager.schedule_async_callback(
-                        5, self._async_transition_end_callback
-                    )
-                    return
-                self.flush_state()
-                self.binary_sensor_timeout.update_timeout(was_closing)
+                    self._transition_timeout(was_closing, transition_start)
+            except Exception:
+                self._transition_timeout(was_closing, transition_start, flush=True)
         else:
-            self.flush_state()
             self.binary_sensor_timeout.update_ok(was_closing)
 
+    def _transition_timeout(
+        self, was_closing: bool, transition_start: float, /, *, flush: bool = False
+    ):
+        if (
+            self.parent.descriptor.type.startswith(mc.TYPE_MSG150)
+            and not self._transition_timeout_retry
+        ):
+            # MSG150 FW 7.1.8 can PUSH the final state after the configured
+            # timeout. One extra check allows for this reporting delay.
+            self._transition_timeout_retry = True
+            self._transition_start = transition_start
+            self.is_closing = was_closing
+            self.is_opening = not was_closing
+            self.schedule_callback(5, self._async_transition_end_callback)
+            return
+        if flush:
+            self.flush_state()
+        self.binary_sensor_timeout.update_timeout(was_closing)
+
     def _get_close_delay(self) -> float:
-        if self.manager.descriptor.type.startswith(mc.TYPE_MSG150):
-            entities = self.manager.entities
-            buzzer = entities.get(f"config_{mc.KEY_BUZZERENABLE}")
-            delay = entities.get(f"config_{mc.KEY_BUZZERDELAYTIME}")
-            if buzzer is not None and buzzer.is_on and delay is not None:
-                return delay.native_value or 0
+        if self.parent.descriptor.type.startswith(mc.TYPE_MSG150):
+            try:
+                config = self.parent.ns_handlers[mn.Appliance_GarageDoor_Config].parsers
+                if config[mc.KEY_BUZZERENABLE].is_on:
+                    return config[mc.KEY_BUZZERDELAYTIME].native_value or 0
+            except KeyError:
+                pass
         return 0
 
-    def _update_transition_duration(self, transition_duration):
+    def _update_transition_duration(self, transition_duration, /):
         self._transition_duration = clamp(
             transition_duration,
-            PARAM_GARAGEDOOR_TRANSITION_MINDURATION,
-            PARAM_GARAGEDOOR_TRANSITION_MAXDURATION,
+            self.PARAM_TRANSITION_MINDURATION,
+            self.PARAM_TRANSITION_MAXDURATION,
         )
         self.extra_state_attributes[self.ATTR_TRANSITION_DURATION] = (
             self._transition_duration
         )
 
-
-class GarageDoorConfigNamespaceHandler(NamespaceHandler):
-
-    number_signalDuration: MLGarageConfigNumber
-    switch_buzzerEnable: MLGarageConfigSwitch
-    number_doorOpenDuration: MLNumber
-    number_doorCloseDuration: MLNumber
-
-    __slots__ = (
-        "number_signalDuration",
-        "switch_buzzerEnable",
-        "number_doorOpenDuration",
-        "number_doorCloseDuration",
-    )
-
-    def __init__(self, device: "Device"):
-        self.number_signalDuration = None  # type: ignore
-        self.switch_buzzerEnable = None  # type: ignore
-        self.number_doorOpenDuration = None  # type: ignore
-        self.number_doorCloseDuration = None  # type: ignore
-        NamespaceHandler.__init__(
-            self,
-            device,
-            mn.Appliance_GarageDoor_Config,
-            handler=self._handle_Appliance_GarageDoor_Config,
-        )
-        if device.descriptor.type.startswith(mc.TYPE_MSG150):
-            # Config also carries the live opener light state on this model.
-            self.polling_period = PARAM_GARAGEDOOR_LIGHT_UPDATE_PERIOD
-
-    def _handle_Appliance_GarageDoor_Config(
-        self, header, payload: "mt.MerossPayloadType"
+    @classmethod
+    @override
+    def namespace_init(
+        cls,
+        ns: mn.Namespace,
+        device: "Device",
+        /,
+        **kwargs: "Unpack[NamespaceHandler.Args]",
     ):
-        # {"config": {"signalDuration": 1000, "buzzerEnable": 0, "doorOpenDuration": 30000, "doorCloseDuration": 30000}}
-        payload = payload[mc.KEY_CONFIG]
-        # Only expose additional controls when the device reports them. Unknown
-        # settings such as signalMode are deliberately left untouched.
-        for key in (mc.KEY_OBENABLE, mc.KEY_LED, mc.KEY_LOCKREMOTE):
-            if key in payload:
-                entity = self.device.entities.get(f"config_{key}")
-                if entity is None:
-                    MLGarageConfigSwitchMSG150(self.device, key, payload)
-                else:
-                    entity.update_onoff(payload[key])
-        if mc.KEY_BUZZERDELAYTIME in payload:
-            key = mc.KEY_BUZZERDELAYTIME
-            entity = self.device.entities.get(f"config_{key}")
-            if entity is None:
-                MLGarageConfigNumber(self.device, key, payload)
-            else:
-                entity.update_device_value(payload[key])
-
-        if mc.KEY_SIGNALDURATION in payload:
-            try:
-                self.number_signalDuration.update_device_value(
-                    payload[mc.KEY_SIGNALDURATION]
-                )
-            except AttributeError:
-                self.number_signalDuration = MLGarageConfigNumber(
-                    self.device,
-                    mc.KEY_SIGNALDURATION,
-                    payload,
-                )
-                self.number_signalDuration.native_step = 0.1
-                self.number_signalDuration.native_min_value = 0.1
-
-        if mc.KEY_BUZZERENABLE in payload:
-            try:
-                self.switch_buzzerEnable.update_onoff(payload[mc.KEY_BUZZERENABLE])
-            except AttributeError:
-                self.switch_buzzerEnable = MLGarageConfigSwitch(
-                    self.device, mc.KEY_BUZZERENABLE, payload
-                )
-
-        if mc.KEY_DOOROPENDURATION in payload:
-            # this config key has been removed in recent firmwares
-            # now we have door open/close duration set per channel (#82)
-            # but legacy ones still manage this
-            try:
-                self.number_doorOpenDuration.update_device_value(  # type: ignore
-                    payload[mc.KEY_DOOROPENDURATION]
-                )
-            except AttributeError:
-                self.number_doorOpenDuration = MLGarageConfigNumber(
-                    self.device,
-                    mc.KEY_DOOROPENDURATION,
-                    payload,
-                )
-        else:
-            # no config for KEY_DOOROPENDURATION: we'll let every channel manage it's own
-            if not self.number_doorOpenDuration:  # use as a guard...
-                device = self.device
-                for channel_digest in device.descriptor.digest[mc.KEY_GARAGEDOOR]:
-                    garage: MLGarage = device.entities[channel_digest[mc.KEY_CHANNEL]]  # type: ignore
-                    # in case MULTIPLECONFIG is supported this code does nothing
-                    # since everything is already in place
-                    garage.number_open_timeout = (
-                        garage.number_open_timeout
-                        or MLGarageEmulatedConfigNumber(garage, mc.KEY_DOOROPENDURATION)
-                    )
-                    # set guard so we don't repeat this 'late conditional init'
-                    self.number_doorOpenDuration = garage.number_open_timeout
-
-        if mc.KEY_DOORCLOSEDURATION in payload:
-            # this config key has been removed in recent firmwares
-            # now we have door open/close duration set per channel (#82)
-            try:
-                self.number_doorCloseDuration.update_device_value(  # type: ignore
-                    payload[mc.KEY_DOORCLOSEDURATION]
-                )
-            except AttributeError:
-                self.number_doorCloseDuration = MLGarageConfigNumber(
-                    self.device,
-                    mc.KEY_DOORCLOSEDURATION,
-                    payload,
-                )
-        else:
-            # no config for KEY_DOORCLOSEDURATION: we'll let every channel manage it's own
-            if not self.number_doorCloseDuration:  # use as a guard...
-                device = self.device
-                for channel_digest in device.descriptor.digest[mc.KEY_GARAGEDOOR]:
-                    garage: MLGarage = device.entities[channel_digest[mc.KEY_CHANNEL]]  # type: ignore
-                    # in case MULTIPLECONFIG is supported this code does nothing
-                    # since everything is already in place
-                    garage.number_close_timeout = (
-                        garage.number_close_timeout
-                        or MLGarageEmulatedConfigNumber(
-                            garage, mc.KEY_DOORCLOSEDURATION
-                        )
-                    )
-                    # set guard so we don't repeat this 'late conditional init'
-                    self.number_doorCloseDuration = garage.number_close_timeout
-
-
-class GarageDoorStateNamespaceHandler(NamespaceHandler):
-
-    def __init__(self, device: "Device"):
-        NamespaceHandler.__init__(
-            self,
-            device,
-            mn.Appliance_GarageDoor_State,
-        )
         descriptor = device.descriptor
         if descriptor.type.startswith(mc.TYPE_MSG200) and (
-            versiontuple(descriptor.firmwareVersion) <= (4, 2, 1)
+            descriptor.fw_version_t <= (4, 2, 1)
         ):
             # trying to patch lacking of state polling (#538)
             # It's not sure querying with the list of channels works.
@@ -1004,36 +779,43 @@ class GarageDoorStateNamespaceHandler(NamespaceHandler):
             # state of all channels, at least on these old firmwares.
             # So we disable NS_ALL 'optimization' and we go straigth to querying for that every time.
             # As we know it now, this namespace accepts this queries:
-            # - single channel in a DICT_C
-            # - all channels in a DICT (only confirmed in 4.0.0+ fw)
-            # TODO: we might check if DICT_C with {"channel": -1 or 65535} works too...(like refoss queries)
-            device.namespace_handlers[mn.Appliance_System_All.name].polling_period = 0
+            # - single channel in a DICT_C_STRICT
+            # - all channels in an empty dict (only confirmed in 4.0.0+ fw)
+            device.handler_all.polling_period = 0
 
-    # interface: NamespaceHandler
-    def _handle_list(self, header, payload, /):
-        """Preserve PUSH sources while accepting both dict and list states."""
-        state = payload[self.ns.key]
-        if header[mc.KEY_METHOD] == mc.METHOD_PUSH and (
-            source := header.get(mc.KEY_TRIGGERSRC)
-        ):
-            # Copy rather than modifying the response used by tracing/diagnostics.
-            if isinstance(state, dict):
-                state = {**state, mc.KEY_TRIGGERSRC: source}
-            else:
-                state = [{**item, mc.KEY_TRIGGERSRC: source} for item in state]
-        self.parse_generic(state)
+        # do not register_parser_class since we don't want to create spurious
+        # GarageDoor at channel 0 (msg200)
+        handler_class = (
+            GarageDoorStateHandler
+            if descriptor.type.startswith(mc.TYPE_MSG150)
+            else NamespaceHandler
+        )
+        nh = handler_class(ns, device, **kwargs)
+        for channel_digest in ns.get_digest(descriptor.digest):
+            channel = channel_digest[mc.KEY_CHANNEL]
+            nh.register_parser(
+                GarageDoor(
+                    channel, device, ns=ns, index=mn.IndexType.channel.get(channel)
+                )
+            )
+        return nh
 
 
-def digest_init_garagedoor(device: "Device", digest: list) -> "DigestInitReturnType":
-    device.platforms.setdefault(MLConfigNumber.PLATFORM, None)
-    device.platforms.setdefault(MLSwitch.PLATFORM, None)
+class GarageDoorStateHandler(NamespaceHandler):
+    """
+    State handler forwarding MSG150 triggerSrc headers to the door parser.
+    """
 
-    handler = GarageDoorStateNamespaceHandler(device)
-
-    for channel_digest in digest:
-        MLGarage(device, channel_digest[mc.KEY_CHANNEL])
-
-    if mn.Appliance_GarageDoor_Config.name in device.descriptor.ability:
-        GarageDoorConfigNamespaceHandler(device)
-
-    return handler.parse_list, (handler,)
+    @override
+    def _handle_index_channel(self, message: "MerossMessage", /):
+        source = (
+            message.header.get(mc.KEY_TRIGGERSRC)
+            if message.header[mc.KEY_METHOD] == mc.METHOD_PUSH
+            else None
+        )
+        for payload in extract_dict_payloads(message.payload[self.id.key]):
+            # GET headers can identify the polling client. Only PUSH headers
+            # carry the operator source; copying preserves the traced message.
+            if source:
+                payload = {**payload, mc.KEY_TRIGGERSRC: source}
+            self._parse_channel(payload)

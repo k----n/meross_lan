@@ -1,27 +1,22 @@
 from homeassistant.components import sensor as haec
 
-from custom_components.meross_lan.devices.mss import (
-    ConsumptionHSensor,
-    ConsumptionXSensor,
-    ElectricitySensor,
-    ElectricityXSensor,
-)
+from custom_components.meross_lan.devices import misc, ms600, mss, system_debug
+from custom_components.meross_lan.devices.hub import ms
 from custom_components.meross_lan.merossclient.protocol import (
     const as mc,
     namespaces as mn,
 )
 from custom_components.meross_lan.merossclient.protocol.namespaces import (
+    hub as mn_h,
     thermostat as mn_t,
 )
 from custom_components.meross_lan.sensor import (
-    MLEnumSensor,
-    MLFilterMaintenanceSensor,
-    MLHumiditySensor,
-    MLLightSensor,
-    MLNumericSensor,
-    MLSignalStrengthSensor,
-    MLTemperatureSensor,
+    EnumParser,
+    FilterMaintenanceSensor,
     ProtocolSensor,
+    SensorEntity,
+    SensorParser,
+    SignalStrengthSensor,
 )
 
 from tests.entities import EntityComponentTest
@@ -36,78 +31,108 @@ class EntityTest(EntityComponentTest):
     DIGEST_ENTITIES = {
         mc.KEY_THERMOSTAT: {
             mc.KEY_MODE: [
-                MLTemperatureSensor
+                SensorParser
             ],  # additional (disabled) current temperature sensor
             mc.KEY_MODEB: [
-                MLTemperatureSensor
+                SensorParser
             ],  # additional (disabled) current temperature sensor
         },
     }
 
     NAMESPACES_ENTITIES = {
-        mn.Appliance_Config_OverTemp.name: [MLEnumSensor],
-        mn.Appliance_Control_ConsumptionH.name: [ConsumptionHSensor],
-        mn.Appliance_Control_ConsumptionX.name: [ConsumptionXSensor],
-        mn.Appliance_Control_Diffuser_Sensor.name: [
-            MLHumiditySensor,
-            MLTemperatureSensor,
+        mn.Appliance_Control_ConsumptionH: [mss.ConsumptionHSensor],
+        mn.Appliance_Control_ConsumptionX: [mss.ConsumptionXSensor],
+        mn.Appliance_Control_Diffuser_Sensor: [
+            SensorParser,
+            SensorParser,
         ],
-        mn.Appliance_Control_Electricity.name: [
-            ElectricitySensor,
-            MLNumericSensor,
-            MLNumericSensor,
-            MLNumericSensor,
+        mn.Appliance_Control_Electricity: [
+            mss.ElectricitySensor,
+            *(
+                _entity_def.type  # type: ignore
+                for _entity_def in mss.ElectricitySensor.ENTITY_DEFS.values()
+            ),
         ],
-        mn.Appliance_Control_ElectricityX.name: [
+        mn.Appliance_Control_ElectricityX: [
             # There's an issue in removing 'ElectricityXSensor' when
             # the code in '_async_test_entities' should remove
             # this class from 'expected_entities'
-            # ElectricityXSensor,
+            mss.ElectricityXSensor,
             *(
-                [
-                    _sensor_def[0]
-                    for _sensor_def in ElectricityXSensor.SENSOR_DEFS.values()
-                ]
+                _entity_def.type  # type: ignore
+                for _entity_def in mss.ElectricityXSensor.ENTITY_DEFS.values()
             ),
-        ]
-        * 6,  # em06 has 6 channels but we might need a better approach for other supporting devices
-        mn.Appliance_Control_FilterMaintenance.name: [MLFilterMaintenanceSensor],
-        mn_t.Appliance_Control_Thermostat_ModeC.name: [  # mts300
-            MLEnumSensor,  # output status sensors
-            MLEnumSensor,
-            MLEnumSensor,
-            MLEnumSensor,
-            MLEnumSensor,
-            MLTemperatureSensor,  # additional (disabled) current temperature sensor
-            MLHumiditySensor,  # additional (disabled) current humidity sensor
         ],
-        mn_t.Appliance_Control_Thermostat_Overheat.name: [MLTemperatureSensor],
-        mn.Appliance_Control_Sensor_Latest.name: [
-            MLHumiditySensor
+        mn.Appliance_Control_FilterMaintenance: [FilterMaintenanceSensor],
+        mn.Appliance_Control_Presence_Config: [
+            # These are entities installed by mn.Appliance_Control_Sensor_LatestX
+            # but we use this namespace to detect presence capability (ms600)
+            ms600.PresenceSensor,
+            ms600.SensorParser,
+            ms600.SensorParser,
+            SensorParser,  # Light
+        ],
+        mn_t.Appliance_Control_Thermostat_ModeC: [  # mts300
+            EnumParser,  # output status sensors
+            EnumParser,
+            EnumParser,
+            EnumParser,
+            EnumParser,
+            SensorParser,  # additional (disabled) current temperature sensor
+            SensorParser,  # additional (disabled) current humidity sensor
+        ],
+        mn_t.Appliance_Control_Thermostat_Frost: [EnumParser],  # warning sensor
+        mn_t.Appliance_Control_Thermostat_Overheat: [
+            EnumParser,  # warning sensor,
+            SensorParser,  # external temperature sensor
+        ],
+        mn.Appliance_Control_Sensor_Latest: [
+            misc.Mts200HumiSensor
         ],  # mts200 (some models)
-        mn.Appliance_System_Runtime.name: [MLSignalStrengthSensor],  # Signal strength
+        mn.Appliance_System_Debug: [
+            system_debug.UptimeSensor,
+            system_debug.SystemDebugSensor,  # network.rssi
+            system_debug.SystemDebugSensor,  # network.channel
+            system_debug.SystemDebugSensor,  # network.wifiDisconnectCount
+            system_debug.SystemDebugSensor,  # cloud.sysDisconnectCount
+            system_debug.SystemDebugSensor,  # system.memFree
+        ],
+        mn.Appliance_System_Runtime: [SignalStrengthSensor],
     }
 
     HUB_SUBDEVICES_ENTITIES = {
-        None: [MLNumericSensor],  # battery sensor
-        mc.TYPE_MS100: [MLHumiditySensor, MLTemperatureSensor],
-        mc.KEY_TEMPHUMI: [MLHumiditySensor, MLTemperatureSensor, MLLightSensor],
-        mc.TYPE_MTS100: [
-            MLTemperatureSensor
-        ],  # additional (disabled) current temperature sensor
-        mc.TYPE_MTS100V3: [
-            MLTemperatureSensor
-        ],  # additional (disabled) current temperature sensor
-        mc.TYPE_MTS150: [
-            MLTemperatureSensor
-        ],  # additional (disabled) current temperature sensor
-        mc.KEY_SMOKEALARM: [MLEnumSensor, MLEnumSensor],  # status, interConn sensors
+        None: {
+            mn_h.Appliance_Hub_Battery: [SensorParser]
+        },  # actual implementation of battery sensor
+        mc.TYPE_MS100: {None: [SensorParser, SensorParser]},  # temp/humi sensors
+        mc.KEY_TEMPHUMI: {
+            mn.Appliance_Control_Sensor_LatestX: [
+                SensorParser,  # temp
+                SensorParser,  # humi
+                SensorParser,  # light
+            ]
+        },
+        mc.TYPE_MTS100: {
+            None: [SensorParser]  # additional (disabled) current temperature sensor
+        },
+        mc.TYPE_MTS150: {
+            None: [
+                SensorParser,  # additional (disabled) current temperature sensor
+                SensorParser,  # motor position
+                SensorParser,  # motor start count
+                SensorParser,  # motor total path
+            ]
+        },
+        mc.KEY_SMOKEALARM: {
+            None: [
+                ms.gs559,  # status
+                EnumParser,  # interConn
+            ]
+        },
     }
 
-    async def async_test_enabled_callback(self, entity: MLEnumSensor | MLNumericSensor):
+    async def async_test_enabled_callback(self, entity: EnumParser | SensorParser):
         pass
 
-    async def async_test_disabled_callback(
-        self, entity: MLEnumSensor | MLNumericSensor
-    ):
+    async def async_test_disabled_callback(self, entity: EnumParser | SensorParser):
         pass

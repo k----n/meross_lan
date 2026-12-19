@@ -1,6 +1,6 @@
 """Test the .helpers module"""
 
-from custom_components.meross_lan.helpers import obfuscate
+from custom_components.meross_lan.merossclient import obfuscate
 from custom_components.meross_lan.merossclient.protocol import const as mc
 
 

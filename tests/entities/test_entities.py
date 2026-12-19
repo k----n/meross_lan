@@ -1,10 +1,9 @@
 from importlib import import_module
-import re
 from typing import TYPE_CHECKING
 
-from homeassistant.helpers.entity import STATE_UNAVAILABLE
+from homeassistant import const as hac
+import pytest
 
-from custom_components.meross_lan.devices.hub import HubMixin
 from custom_components.meross_lan.merossclient.protocol import (
     const as mc,
     namespaces as mn,
@@ -14,10 +13,13 @@ from tests import const as tc, helpers
 from tests.entities import EntityComponentTest
 
 if TYPE_CHECKING:
+    from typing import Iterable, Mapping
+
     from homeassistant.core import HomeAssistant
     from pytest import CaptureFixture
 
-    from custom_components.meross_lan.helpers.device import BaseDevice
+    from custom_components.meross_lan.helpers.entity import Entity
+    from emulator import EmulatorBuildArgs
 
     from tests.entities import (
         DeviceEntitiesType,
@@ -37,14 +39,10 @@ COMPONENTS_TESTS = {}
 DEVICE_ENTITIES = []
 DIGEST_ENTITIES = {}
 NAMESPACES_ENTITIES = {}
-HUB_SUBDEVICES_ENTITIES = {None: []}
-
-# list of exclusions from the general rule which states that
-# every entity must be 'available' once the device is loaded
-# this might be due to malformed traces which miss some info
-# and so cannot properly 'online' the releated entity. Use with care!
-UNAVAILABLE_ENTITIES = {}
-
+HUB_SUBDEVICES_ENTITIES = {None: {None: []}}
+# Scans our platform testers and install them.
+# During installation of the platform, its configuration is being read-in and
+# blended so to build maps for namespaces and entities expectancy/behaviors
 for entity_domain in (
     "binary_sensor",
     "button",
@@ -57,7 +55,9 @@ for entity_domain in (
     "number",
     "select",
     "sensor",
+    "siren",
     "switch",
+    "update",
 ):
     module = import_module(f".{entity_domain}", "tests.entities")
     entity_test: EntityComponentTest = module.EntityTest()
@@ -68,17 +68,16 @@ for entity_domain in (
 
     for digest_key, entity_types in entity_test.DIGEST_ENTITIES.items():
         # digest entity type description might be hiearchical
-        # since digest iteslf might be a dict hierarchy (2 levels though)
+        # since digest itself might be a dict hierarchy (2 levels though)
         try:
             container = DIGEST_ENTITIES[digest_key]
-            assert type(container) is type(entity_types)
-            if isinstance(entity_types, dict):
-                assert isinstance(container, dict)
+            if type(entity_types) is dict:
+                assert type(container) is dict
                 for sub_digest_key, sub_entity_types in entity_types.items():
                     sub_container = container.setdefault(sub_digest_key, [])
                     sub_container.extend(sub_entity_types)
             else:
-                assert isinstance(container, list)
+                assert type(container) is list and type(entity_types) is list
                 container.extend(entity_types)
         except KeyError:
             DIGEST_ENTITIES[digest_key] = entity_types.copy()
@@ -89,165 +88,211 @@ for entity_domain in (
         except KeyError:
             NAMESPACES_ENTITIES[namespace] = list(entity_types)
 
-    for subdevice_type, entity_types in entity_test.HUB_SUBDEVICES_ENTITIES.items():
+    for (
+        subdevice_type,
+        namespace_entity_types,
+    ) in entity_test.HUB_SUBDEVICES_ENTITIES.items():
         try:
-            HUB_SUBDEVICES_ENTITIES[subdevice_type].extend(entity_types)
+            container = HUB_SUBDEVICES_ENTITIES[subdevice_type]
         except KeyError:
-            HUB_SUBDEVICES_ENTITIES[subdevice_type] = list(entity_types)
+            HUB_SUBDEVICES_ENTITIES[subdevice_type] = container = {}
+        for namespace, entity_types in namespace_entity_types.items():
+            try:
+                container[namespace].extend(entity_types)
+            except KeyError:
+                container[namespace] = list(entity_types)
+
+# clone some mts subdevice types since they are just aliases for the same device type
+HUB_SUBDEVICES_ENTITIES["mts100v3"] = HUB_SUBDEVICES_ENTITIES["mts100"]
+HUB_SUBDEVICES_ENTITIES["mts150p"] = HUB_SUBDEVICES_ENTITIES["mts150"]
+
+EMULATOR_ARGS = {build_args.uuid: build_args for build_args in helpers.scan_emulators()}
 
 
+@pytest.mark.parametrize(
+    ("uuid", "build_args"),
+    EMULATOR_ARGS.items(),
+    ids=EMULATOR_ARGS.keys(),
+)
 async def test_entities(
     request,
-    hass: "HomeAssistant",
-    capsys: "CaptureFixture",
+    hass: HomeAssistant,
+    capsys: CaptureFixture,
     disable_entity_registry_update,
+    snapshot,
+    uuid: str,
+    build_args: EmulatorBuildArgs,
 ):
     """
     tests basic (and complex sometimes) entities behavior when running/responding
     to actual HA service calls. We're looping through all of our emulator traces
     in order to try cover all of the entities features. For each entity platform
     the test code is defined in the respective module.
+    # TODO!! add expectancy for enabled/disabled entities
+    # TODO add expected GarageTimeoutBinarySensor for GarageDoor (and maybe some others in garageConfig)
     """
     EntityComponentTest.hass = hass
-    EntityComponentTest.hass_states = hass.states
-    EntityComponentTest.hass_service_call = hass.services.async_call
-
-    unexpected_entities_summary: dict[str, list[str]] = {}
-    unavailable_entities_summary: dict[str, list[str]] = {}
+    EntityComponentTest.get_hass_state = hass.states.get
+    EntityComponentTest.async_hass_service_call = hass.services.async_call
 
     try:
-        for emulator in helpers.build_emulators():
+        emulator = helpers.emulator.build_emulator(
+            build_args.trace_path, **build_args.kwargs
+        )
+        descriptor = emulator.descriptor
+        EntityComponentTest.ability = ability = descriptor.ability
+        EntityComponentTest.digest = digest = descriptor.digest
+        ishub = mc.KEY_HUB in digest
 
-            descriptor = emulator.descriptor
-            EntityComponentTest.ability = ability = descriptor.ability
-            EntityComponentTest.digest = digest = descriptor.digest
-            ishub = mc.KEY_HUB in digest
-
-            EntityComponentTest.expected_entity_types = expected_entities = (
-                DEVICE_ENTITIES.copy()
-            )
-            _add_func = expected_entities.extend
-            for digest_key, entity_types in DIGEST_ENTITIES.items():
-                if digest_key in digest:
-                    sub_digest = digest[digest_key]
-                    if isinstance(entity_types, list):
-                        if isinstance(sub_digest, list):
-                            for _ in sub_digest:
-                                _add_func(entity_types)
-                        else:
-                            # this is somewhat specific for "light" digest key
-                            # which doesn't carry a list but just a single channel
-                            # dict struct
+        unexpected: list[str] = []
+        unavailable: list[str] = []
+        EntityComponentTest.expected_entity_types = expected = DEVICE_ENTITIES.copy()
+        _add_func = expected.extend
+        for digest_key, entity_types in DIGEST_ENTITIES.items():
+            if digest_key in digest:
+                sub_digest = digest[digest_key]
+                if type(entity_types) is list:
+                    if type(sub_digest) is list:
+                        for _ in sub_digest:
                             _add_func(entity_types)
-                    else:  # digest carries a 2nd level
-                        assert isinstance(sub_digest, dict)
-                        for sub_digest_key, sub_entity_types in entity_types.items():
-                            if sub_digest_key in sub_digest:
-                                for channel_digest in sub_digest[sub_digest_key]:
-                                    _add_func(sub_entity_types)
+                    else:
+                        # this is somewhat specific for "light" digest key
+                        # which doesn't carry a list but just a single channel
+                        # dict struct
+                        _add_func(entity_types)
+                else:  # digest carries a 2nd level
+                    assert type(entity_types) is dict
+                    assert type(sub_digest) is dict
+                    for sub_digest_key, sub_entity_types in entity_types.items():
+                        if sub_digest_key in sub_digest:
+                            for channel_digest in sub_digest[sub_digest_key]:
+                                _add_func(sub_entity_types)
 
-            for namespace, entity_types in NAMESPACES_ENTITIES.items():
-                if namespace in ability:
-                    _add_func(entity_types)
-            if ishub:
-                subdevice_ids = set()
-                for p_subdevice in digest[mc.KEY_HUB][mc.KEY_SUBDEVICE]:
-                    subdevice_id = p_subdevice[mc.KEY_ID]
-                    if subdevice_id in subdevice_ids:
-                        # get rid of duplicated ids in digest..they'll be
-                        # discarded in Hub too
-                        # (see trace msh300hk-01234567890123456789012345678916)
-                        continue
-                    # Add the expected entities common to any device type
-                    _add_func(HUB_SUBDEVICES_ENTITIES[None])
-                    # Record the id to check for duplicates
-                    subdevice_ids.add(subdevice_id)
-                    for p_key, p_value in p_subdevice.items():
-                        if isinstance(p_value, dict):
-                            if p_key in HUB_SUBDEVICES_ENTITIES:
-                                _add_func(HUB_SUBDEVICES_ENTITIES[p_key])
-                            break
+        _ns_channels = len(descriptor.channels) or 1
+        for ns in (_ns for _ns in NAMESPACES_ENTITIES if _ns in ability):
+            _add_func(
+                NAMESPACES_ENTITIES[ns] * _ns_channels
+                if ns.index_type is mn.IndexType.channel
+                else NAMESPACES_ENTITIES[ns]
+            )
 
-            async with helpers.DeviceContext(request, hass, emulator) as device_context:
-                EntityComponentTest.device_context = device_context
+        if ishub:
+            subdevice_ids = set()
+            for subdevice in descriptor.subdevices:
+                if subdevice.id in subdevice_ids:
+                    # get rid of duplicated ids in digest..they'll be
+                    # discarded in Hub too
+                    # (see trace msh300hk-01234567890123456789012345678916)
+                    continue
+                # Record the id to check for duplicates
+                subdevice_ids.add(subdevice.id)
+                # Add the expected entities common to any subdevice type
+                subdevice_entity_types = HUB_SUBDEVICES_ENTITIES[None]
+                for ns in (
+                    _ns
+                    for _ns in subdevice_entity_types
+                    if (_ns is None) or (_ns in ability)
+                ):
+                    _add_func(subdevice_entity_types[ns])
+                # Add the expected entities for the specific subdevice type
                 try:
-                    device_name = device_context.config_entry.title
-                    with capsys.disabled():
-                        print(f"\nTesting {device_name}")
-                        print(
-                            f"Expected entities: {[_entity_type.__name__ for _entity_type in expected_entities]}"
-                        )
-                    unexpected_entities: list[str] = []
-                    unavailable_entities: list[str] = []
-                    device = await device_context.perform_coldstart()
-                    await _async_test_entities(
-                        device,
-                        expected_entities,
-                        unexpected_entities,
-                        unavailable_entities,
+                    subdevice_entity_types = HUB_SUBDEVICES_ENTITIES[
+                        subdevice.key_digest
+                    ]
+                except KeyError:
+                    continue
+                else:
+                    for ns in (
+                        _ns
+                        for _ns in subdevice_entity_types
+                        if (_ns is None) or (_ns in ability)
+                    ):
+                        _add_func(subdevice_entity_types[ns])
+                        if subdevice.type == mc.TYPE_MST200:
+                            # mst subdevice has a list of water flow sensors
+                            # one for each channel (1 or 2)
+                            _add_func(subdevice_entity_types[ns])
+
+        async with helpers.DeviceContext(
+            request, hass, emulator, auto_poll=True
+        ) as device_context:
+            EntityComponentTest.device_context = device_context
+            try:
+                device_name = device_context.logtag
+                with capsys.disabled():
+                    print(f"\nTesting {device_name}")
+                    print(
+                        f"Expected entities: {[_entity_type.__name__ for _entity_type in expected]}"
                     )
-                    if ishub:
-                        assert isinstance(device, HubMixin)
-                        for subdevice in device.subdevices.values():
-                            await _async_test_entities(
-                                subdevice,
-                                expected_entities,
-                                unexpected_entities,
-                                unavailable_entities,
-                            )
+                device_context.dump_ns_handlers()
+                device = device_context.device
+                assert device.descriptor.is_hub == ishub
+                await _async_test_entities(
+                    device.entities_iterable, expected, unexpected, unavailable
+                )
 
-                    if unexpected_entities:
-                        unexpected_entities_summary[device_name] = unexpected_entities
-                    if unavailable_entities:
-                        unavailable_entities_summary[device_name] = unavailable_entities
+                entities_snapshot = {
+                    internal_id: {
+                        "class": entity.__class__,
+                    }
+                    | {
+                        attr: getattr(entity, attr)
+                        for attr in (
+                            "unique_id",
+                            "index",
+                            "ns",
+                            "key_value",
+                            "device_scale",
+                            "device_class",
+                            "supported_features",
+                            "native_unit_of_measurement",
+                            "effect_list",  # Light entities
+                            "options",  # Select/Enum entities
+                        )
+                        if hasattr(entity, attr)
+                    }
+                    for internal_id, entity in device.entities.items()
+                }
+                assert snapshot == entities_snapshot
 
-                    assert (
-                        not expected_entities
-                    ), f"{device_name} does not generate {expected_entities}"
-
-                except BaseException as e:
-                    e.args = (*e.args, EntityComponentTest.entity_id)
-                    raise e
-                finally:
-                    EntityComponentTest.device_context = None  # type: ignore
-                    EntityComponentTest.entity_id = ""
+            except BaseException as e:
+                e.args = (*e.args, EntityComponentTest.entity_id)
+                raise e
+            finally:
+                EntityComponentTest.device_context = None  # type: ignore
+                EntityComponentTest.entity_id = ""
     finally:
         EntityComponentTest.hass = None  # type: ignore
-        EntityComponentTest.hass_states = None  # type: ignore
-        EntityComponentTest.hass_service_call = None  # type: ignore
+        EntityComponentTest.get_hass_state = None  # type: ignore
+        EntityComponentTest.async_hass_service_call = None  # type: ignore
 
     with capsys.disabled():
-        print("\nUnexpected entities:")
-        for device_name, unexpected_entities in unexpected_entities_summary.items():
-            if unexpected_entities:
-                print(
-                    f"- {device_name}:\n{[_entity for _entity in unexpected_entities]}\n"
-                )
-        print("\nUnavailable entities:")
-        for device_name, unavailable_entities in unavailable_entities_summary.items():
-            if unavailable_entities:
-                print(
-                    f"- {device_name}:\n{[_entity for _entity in unavailable_entities]}\n"
-                )
+        if unexpected:
+            print(f"\n - Unexpected entities: {[_entity for _entity in unexpected]}\n")
+        if unavailable:
+            print(f"\n - Unavailable entities: {[_entity for _entity in unavailable]}")
+        if expected:
+            print(f"\n - Missing entities: {[_type.__name__ for _type in expected]}")
 
 
 async def _async_test_entities(
-    manager: "BaseDevice",
-    expected_entities: "MerossEntityTypesList",
-    unexpected_entities: list[str],
-    unavailable_entities: list[str],
+    entities: "Iterable[Entity]",
+    expected: "MerossEntityTypesList",
+    unexpected: list[str],
+    unavailable: list[str],
 ):
-    for entity in manager.entities.values():
+    for entity in entities:
 
         entity_class = entity.__class__
 
         if entity.PLATFORM not in COMPONENTS_TESTS:
             # TODO: add missing platform tests
             helpers.LOGGER.warning("Missing testing for platform %s", entity.PLATFORM)
-            unexpected_entities.append(entity.logtag)
+            unexpected.append(entity.logtag)
             continue
 
         EntityComponentTest.entity_id = entity_id = entity.entity_id
+        assert entity_id, "entity not registered %r" % entity
 
         entity_component_test = COMPONENTS_TESTS[entity.PLATFORM]
         assert isinstance(entity, entity_component_test.ENTITY_TYPE)
@@ -255,20 +300,20 @@ async def _async_test_entities(
         # This will ensure the entity is 'available' as per an online device
         await entity_component_test.async_test_each_callback(entity)
 
-        if entity_class in expected_entities:
-            expected_entities.remove(entity_class)
+        if entity_class in expected:
+            expected.remove(entity_class)
         else:
-            unexpected_entities.append(entity.logtag)
+            unexpected.append(entity.logtag)
 
-        state = EntityComponentTest.hass_states.get(entity_id)
+        state = EntityComponentTest.get_hass_state(entity_id)
         if state:
             assert entity.hass_connected
-            if state.state == STATE_UNAVAILABLE:
+            if state.state == hac.STATE_UNAVAILABLE:
                 # state availability should be asserted in the future
                 # since it's an indication of failure in polling
                 # device state. Right now we have issues in parsing ms600
                 # so we have to demote this to a warning in our test logs
-                unavailable_entities.append(entity.logtag)
+                unavailable.append(entity.logtag)
             await entity_component_test.async_test_enabled_callback(entity)
         else:
             # entity not loaded in HA

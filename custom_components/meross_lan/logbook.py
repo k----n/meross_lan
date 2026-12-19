@@ -1,4 +1,6 @@
-"""Logbook descriptions for Meross LAN events."""
+"""
+Logbook descriptions for MSG150 garage door trigger events.
+"""
 
 from collections.abc import Callable
 from typing import Any
@@ -10,20 +12,13 @@ EVENT_GARAGEDOOR_TRIGGER = "meross_lan_garagedoor_trigger"
 
 @callback
 def async_describe_events(
-    hass: HomeAssistant,
-    async_describe_event: Callable[..., None],
+    hass: HomeAssistant, async_describe_event: Callable[..., None]
 ) -> None:
-    """Register the garage door trigger event description with Logbook."""
+    """Register garage door trigger descriptions with Logbook."""
 
     @callback
-    def async_describe_garagedoor_trigger(event: Any) -> dict[str, str]:
-        source = event.data["source"]
-        return {
-            "name": f"Garage Door triggered by {source}",
-        }
+    def describe_trigger(event: Any) -> dict[str, str]:
+        # Activity details shows the context name for these custom events.
+        return {"name": f"Garage Door triggered by {event.data['source']}"}
 
-    async_describe_event(
-        "meross_lan",
-        EVENT_GARAGEDOOR_TRIGGER,
-        async_describe_garagedoor_trigger,
-    )
+    async_describe_event("meross_lan", EVENT_GARAGEDOOR_TRIGGER, describe_trigger)

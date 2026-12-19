@@ -1,62 +1,73 @@
 from homeassistant.components import switch as haec
-from homeassistant.helpers.entity import STATE_OFF, STATE_ON
 
-from custom_components.meross_lan.devices.hub import MST100SubDevice
-from custom_components.meross_lan.devices.mss import OverTempEnableSwitch
-from custom_components.meross_lan.devices.thermostat.mtsthermostat import (
-    MtsConfigSwitch,
-    MtsExternalSensorSwitch,
+from custom_components.meross_lan import fan, switch
+from custom_components.meross_lan.devices import (
+    garagedoor as gd,
+    rollershutter as rs,
+    thermostat as mts,
 )
+from custom_components.meross_lan.devices.hub import mst
 from custom_components.meross_lan.merossclient.protocol import (
     const as mc,
     namespaces as mn,
 )
 from custom_components.meross_lan.merossclient.protocol.namespaces import (
+    hub as mn_h,
     thermostat as mn_t,
 )
-from custom_components.meross_lan.switch import (
-    MLEmulatedSwitch,
-    MLToggle,
-    MLToggleX,
-    PhysicalLockSwitch,
-)
 
-from tests.entities import EntityComponentTest
+from tests.entities import ToggleEntityComponentTest
 
 
-class EntityTest(EntityComponentTest):
+class EntityTest(ToggleEntityComponentTest):
 
     ENTITY_TYPE = haec.SwitchEntity
 
     # special care here since light and cover entity could manage the togglex
     # namespace
     DIGEST_ENTITIES = {
-        mc.KEY_TOGGLEX: [MLToggleX],
+        mc.KEY_TOGGLEX: [switch.ToggleX],
     }
     NAMESPACES_ENTITIES = {
-        mn.Appliance_Config_OverTemp.name: [OverTempEnableSwitch],
-        mn.Appliance_Control_PhysicalLock.name: [PhysicalLockSwitch],
-        mn_t.Appliance_Control_Thermostat_ModeC.name: [
-            MLEmulatedSwitch,  # fan_hold_enable
+        mn.Appliance_Config_Alarm: [switch.SwitchParser],
+        mn.Appliance_Config_OverTemp: [switch.SwitchParser],
+        mn.Appliance_Control_PhysicalLock: [switch.PhysicalLockSwitch],
+        mn.Appliance_Control_PowerRetention: [fan.PowerRetention],
+        mn_t.Appliance_Control_Thermostat_ModeC: [
+            switch.EmulatedSwitch,  # fan_hold_enable
         ],
-        mn_t.Appliance_Control_Thermostat_Frost.name: [MtsConfigSwitch],
-        mn_t.Appliance_Control_Thermostat_Sensor.name: [MtsExternalSensorSwitch],
-        mn_t.Appliance_Control_Thermostat_Overheat.name: [MtsConfigSwitch],
-        mn.Appliance_Control_Toggle.name: [MLToggle],
+        mn_t.Appliance_Control_Thermostat_Frost: [
+            switch.SwitchParser
+        ],  # optional enabler
+        mn_t.Appliance_Control_Thermostat_Sensor: [mts.MtsExternalSensorSwitch],
+        mn_t.Appliance_Control_Thermostat_Overheat: [
+            switch.SwitchParser
+        ],  # optional enabler
+        mn_t.Appliance_Control_Thermostat_SummerMode: [mts.MtsSummerMode],
+        mn_t.Appliance_Control_Thermostat_WindowOpened: [switch.SwitchParser],  # detect
+        mn.Appliance_Control_Toggle: [switch.Toggle],
+        mn.Appliance_GarageDoor_Config: [
+            gd.GarageConfigSwitch,  # buzzerEnable
+        ],
+        mn.Appliance_GarageDoor_MultipleConfig: [
+            gd.GarageEnableSwitch,
+            gd.GarageConfigSwitch,
+        ],
+        mn.Appliance_RollerShutter_Adjust: [rs.RollerShutterAdjustSwitch],
     }
     HUB_SUBDEVICES_ENTITIES = {
-        mc.TYPE_MTS100: [MLEmulatedSwitch],  # patch hvacaction
-        mc.TYPE_MTS100V3: [MLEmulatedSwitch],  # patch hvacaction
-        mc.TYPE_MTS150: [MLEmulatedSwitch],  # patch hvacaction
-        mc.KEY_MST: [MST100SubDevice.OnOffSwitch],
+        mc.TYPE_MTS100: {None: [switch.EmulatedSwitch]},  # patch_hvacaction
+        mc.TYPE_MTS150: {
+            None: [switch.EmulatedSwitch],  # patch_hvacaction
+            mn_h.Appliance_Hub_SubDevice_Beep: [switch.SwitchParser],
+        },
+        mc.KEY_DOORWINDOW: {mn_h.Appliance_Hub_SubDevice_Beep: [switch.SwitchParser]},
+        mc.KEY_MST: {
+            mn_h.Appliance_Control_Water: [mst.mst.Switch],  # main watering control
+            mn.Appliance_Config_DeviceCfg: [
+                switch.SwitchParser,  # mstCfg_wfm
+                switch.SwitchParser,  # mstCfg_calibration_onoff
+            ],
+        },
+        mc.KEY_WATERLEAK: {mn_h.Appliance_Hub_SubDevice_Beep: [switch.SwitchParser]},
     }
-
-    async def async_test_enabled_callback(self, entity: haec.SwitchEntity):
-        await self.async_service_call_check(haec.SERVICE_TURN_ON, STATE_ON)
-        await self.async_service_call_check(haec.SERVICE_TURN_OFF, STATE_OFF)
-
-    async def async_test_disabled_callback(self, entity: haec.SwitchEntity):
-        await entity.async_turn_on()
-        assert entity.is_on
-        await entity.async_turn_off()
-        assert not entity.is_on

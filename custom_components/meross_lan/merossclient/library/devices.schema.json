@@ -1,0 +1,53 @@
+{
+    "title": "Merossclient library devices properties database",
+    "description": "Contains configuration parameters associated with every known Meross device used in the library",
+    "type": "array",
+    "items": {
+        "type": "object",
+        "required": [
+            "type"
+        ],
+        "properties": {
+            "type": {
+                "type": "string"
+            },
+            "parent": {
+                "type": "string"
+            },
+            "name": {
+                "type": "string"
+            },
+            "channels": {
+                "type": "array",
+                "items": {
+                    "type": "integer"
+                }
+            },
+            "is_refoss": {
+                "type": "boolean"
+            }
+        },
+        "allOf": [
+            {
+                "comment": "Apply constraint for Thermostat parameters (mts)",
+                "if": {
+                    "properties": {
+                        "type": {
+                            "pattern": "^mts"
+                        }
+                    }
+                },
+                "then": {
+                    "required": [
+                        "temperature_scale"
+                    ],
+                    "properties": {
+                        "temperature_scale": {
+                            "type": "number"
+                        }
+                    }
+                }
+            }
+        ]
+    }
+}
