@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import importlib
 import re
 from time import gmtime, time
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Callable, NamedTuple, override
 import zoneinfo
 
 from .library import DEVICES_LIBRARY
@@ -20,9 +20,11 @@ if TYPE_CHECKING:
         Any,
         Callable,
         ClassVar,
+        Collection,
         Final,
         Iterable,
         Mapping,
+        NamedTuple,
         NotRequired,
         Protocol,
         Self,
@@ -31,7 +33,7 @@ if TYPE_CHECKING:
         Unpack,
     )
 
-    from cloudapi import LatestVersionType
+    from cloudapi import DeviceInfoType, LatestVersionType
 
     from .library import DeviceParameters
     from .protocol import types as mt
@@ -268,39 +270,47 @@ def get_element_by_index_safe[_T: "Mapping"](
             return p
 
 
-def update_dict_strict(dst_dict: "mt.JsonDict | Any", src_dict: "mt.JsonMapping"):
+def update_dict_strict[_T: "mt.JsonDict"](
+    dst_dict: _T, src_dict: "mt.JsonMapping"
+) -> _T:
     """Updates (merge) the dst_dict with values from src_dict checking
     their existence in dst_dict before applying. Used in emulators to update
     current state when receiving a SET payload. This is needed for testing so
     that we're sure the meross_lan client doesn't pollute the emulator device
     state with wrong or unexpected keys. TODO: we should also add a semantic
-    value check to ensure it is valid."""
-    for key, value in src_dict.items():
-        if key in dst_dict:
-            dst_value = dst_dict[key]
-            dst_type = type(dst_value)
-            if dst_type is type(value):
-                if dst_type is dict:
-                    update_dict_strict(dst_value, value)
-                else:
-                    dst_dict[key] = value
-
-
-def update_dict_strict_by_index[_T: "mt.JsonMapping"](
-    dst_lst: "Iterable[_T]", src_dict: _T, index_type=mn.IndexType.channel
-) -> _T:
+    value check to ensure it is valid.
+    Returns a dict with the old key values in dst_dict if changed (empty means no update).
     """
-    Much like get_element_by_key scans the dst list looking for the first item matching
-    the key value to the corresponding one in src_dict. Usually looking for the matching
-    channel payload inside list payloads. Before returning, merges the src_dict into
-    the matched dst_dict
+    changed: _T = {}  # type: ignore
+    for key in src_dict.keys() & dst_dict.keys():
+        src_value = src_dict[key]
+        dst_value = dst_dict[key]
+        dst_type = type(dst_value)
+        if dst_type is type(src_value):
+            if dst_type is dict:
+                if _inner_changed := update_dict_strict(dst_value, src_value):
+                    changed[key] = _inner_changed
+            elif dst_value != src_value:
+                changed[key] = dst_value
+                dst_dict[key] = src_value
+    return changed
+
+
+def update_dict_strict_by_index[_T: "mt.JsonDict"](
+    dst: "_T | list[_T]", src_dict: _T, index_type=mn.IndexType.channel
+) -> tuple[_T, _T]:
+    """
+    Much like 'get_element_by_key' matches the indexed dict inside dst (or dst itself).
+    Usually looking for the matching channel dict inside a dicts list. Before returning,
+    merges the src_dict into the matched dst_dict.
+    Returns both the updated dst dict and the 'changed' dict with
+    previous key values (see 'update_dict_strict').
     """
     index = index_type.index(src_dict)
-    for dst_dict in dst_lst:
+    for dst_dict in extract_dict_payloads(dst):
         if index.matches(dst_dict):
-            update_dict_strict(dst_dict, src_dict)
-            return dst_dict
-    raise KeyError(f"No match for index '{index_type}' on '{src_dict}' in {dst_lst}")
+            return dst_dict, update_dict_strict(dst_dict, src_dict)
+    raise KeyError(f"No match for index '{index_type}' on '{src_dict}' in {dst}")
 
 
 def extract_dict_payloads[_T](payload: "_T | Sequence[_T]") -> "Iterable[_T]":
@@ -454,10 +464,29 @@ class HostAddress:
     @staticmethod
     def build(address: str, default_port=mc.MQTT_DEFAULT_PORT):
         """Splits the eventual :port suffix from domain and return (host, port)"""
+        # TODO: maybe use a regex to enforce some syntax and raise error when explicitly wrong
         if (colon_index := address.find(":")) != -1:
             return HostAddress(address[0:colon_index], int(address[colon_index + 1 :]))
         else:
             return HostAddress(address, default_port)
+
+    @staticmethod
+    def from_device_info(device_info: "DeviceInfoType"):
+        """Returns an iterator for (unique) host addresses extracted from a DeviceInfoType cloudapi struct."""
+        try:
+            domain = HostAddress.build(device_info[mc.KEY_DOMAIN])
+        except Exception:
+            pass
+        else:
+            yield domain
+
+        try:
+            reserved_domain = HostAddress.build(device_info[mc.KEY_RESERVEDDOMAIN])
+        except Exception:
+            pass
+        else:
+            if reserved_domain != domain:
+                yield reserved_domain
 
     def __init__(self, host: str, port: int):
         self.host = host
@@ -531,16 +560,30 @@ class Descriptor:
     with payloads from the same device. There is no check in place to avoid this but the class is designed so.
     """
 
+    class _Attr(NamedTuple):
+        func: Callable[[Descriptor], Any]
+        reset_on_attr: tuple[str, ...] = ()
+        """Collection of depending fields (attributes names) for which a change (setattr) should invalidate the attribute itself
+        so that it is recomputed at next access."""
+
+    # re-usable presets for _Attr definitions
+    _ATTR_RESET_TYPE = (mc.KEY_TYPE,)
+    _ATTR_RESET_TYPE_SUBTYPE = (
+        mc.KEY_TYPE,
+        mc.KEY_SUBTYPE,
+    )
+
     if TYPE_CHECKING:
-        _DYNAMIC_ATTRS: ClassVar[Mapping[str, tuple[bool, Callable[[Self], Any]]]]
+        _DYNAMIC_ATTRS: ClassVar[Mapping[str, _Attr]]
+        id: Final[str]  # type: ignore
         type: str
         subType: str
+        fqtype: str
         parameters: DeviceParameters
         hw_version: str | None
         fw_version: str | None
         productname: str
         productnametype: str
-        productmodel: str
         type_class: str  # The 'prefix' of the device type
         is_refoss: bool
 
@@ -548,36 +591,44 @@ class Descriptor:
     # with the trick they got reset (conditionally) every time we update the descriptor
     # with a fresh payload so they would be recalculated.
     _DYNAMIC_ATTRS = {
-        mc.KEY_TYPE: (False, lambda _self: mc.TYPE_UNKNOWN),
-        mc.KEY_SUBTYPE: (False, lambda _self: mc.TYPE_UNKNOWN),
-        "parameters": (False, lambda _self: DEVICES_LIBRARY[_self.type]),
-        "hw_version": (True, lambda _self: None),
-        "fw_version": (True, lambda _self: None),
-        "productname": (False, lambda _self: _self.parameters["name"]),
-        "productnametype": (
-            False,
+        mc.KEY_ID: _Attr(lambda _self: mc.TYPE_UNKNOWN),
+        mc.KEY_TYPE: _Attr(lambda _self: mc.TYPE_UNKNOWN),
+        mc.KEY_SUBTYPE: _Attr(lambda _self: mc.TYPE_UNKNOWN),
+        "fqtype": _Attr(
+            lambda _self: f"{_self.type}:{_self.subType}", _ATTR_RESET_TYPE_SUBTYPE
+        ),
+        "parameters": _Attr(
+            lambda _self: DEVICES_LIBRARY[_self.type], _ATTR_RESET_TYPE
+        ),
+        "hw_version": _Attr(lambda _self: None),
+        "fw_version": _Attr(lambda _self: None),
+        "productname": _Attr(lambda _self: _self.parameters["name"], _ATTR_RESET_TYPE),
+        "productnametype": _Attr(
             lambda _self: (
                 f"{_self.productname} ({_self.type})"
                 if _self.productname != _self.type
                 else _self.type
             ),
+            _ATTR_RESET_TYPE,
         ),
-        "productmodel": (False, lambda _self: f"{_self.type}-{_self.subType}"),
-        "type_class": (
-            False,
+        "type_class": _Attr(
             lambda _self: (
                 re.match(r"^[a-z]*", _self.type).group(0)  # type: ignore # This will always match
             ),
+            _ATTR_RESET_TYPE,
         ),
-        "is_refoss": (False, lambda _self: mc.RefossModel.match(_self.type)),
+        "is_refoss": _Attr(
+            lambda _self: _self.parameters.get("is_refoss"), _ATTR_RESET_TYPE
+        ),
     }
 
     __slots__ = (*_DYNAMIC_ATTRS.keys(),)
 
     def __getattr__(self, name):
-        for cls in type(self).mro():
+        cls: Descriptor
+        for cls in type(self).mro():  # type: ignore
             try:
-                value = cls._DYNAMIC_ATTRS[name][1](self)
+                value = cls._DYNAMIC_ATTRS[name].func(self)
                 setattr(self, name, value)
                 return value
             except KeyError:
@@ -589,19 +640,36 @@ class Descriptor:
             f"'{type(self).__name__}' object has no attribute '{name}'"
         )
 
-    def _reset(self):
-        for cls in type(self).mro():
-            for attr in (
-                attr
-                for attr, dyn_attr_def in cls._DYNAMIC_ATTRS.items()
-                if dyn_attr_def[0]
+    def reset(self, attr_name: str):
+        cls: Descriptor
+        for cls in type(self).mro():  # type: ignore
+            for name in (
+                _name
+                for _name, _attr in cls._DYNAMIC_ATTRS.items()
+                if attr_name in _attr.reset_on_attr
             ):
                 try:
-                    delattr(self, attr)
+                    delattr(self, name)
                 except AttributeError:
                     pass
             if cls is Descriptor:
                 break
+
+    def update_type(self, type: str, subtype: str):
+        """Used to update the original type/subType pair from cloud info.
+        In general we extract type/subType from device querying but cloudapi might
+        report a 'refined' pair. This is true for both devices and subdevices.
+        We have notes of device subType 'override' in #774 and this is sensible in order
+        to correctly match firmware versions availability.
+        Also, and more important, subdevice type/subtype is not always clearly inferred
+        from hub querying (#773) thus the need to have a reliable and consistent way to fix this.
+        """
+        if self.type != type:
+            self.type = type
+            self.reset(mc.KEY_TYPE)
+        if self.subType != subtype:
+            self.subType = subtype
+            self.reset(mc.KEY_SUBTYPE)
 
     @property
     def fw_version_t(self):
@@ -610,8 +678,7 @@ class Descriptor:
     def get_upgrade_info(
         self, latest_version: "LatestVersionType", /
     ) -> tuple[str | None, ...]:
-        """If an update is available returns a tuple of (installed_version, latest_version, release_summary).
-        This might raise AttributeError if latest_version is not externally set."""
+        """If an update is available returns a tuple of (installed_version, latest_version, release_summary)."""
         try:
             return (
                 self.fw_version,
@@ -619,7 +686,7 @@ class Descriptor:
                 latest_version.get(mc.KEY_DESCRIPTION),
             )
         except Exception:
-            return None, None, None
+            return self.fw_version, None, None
 
     def get_upgrade_payload(
         self, latest_version: "LatestVersionType", /
@@ -634,12 +701,12 @@ class SubDeviceDescriptor(Descriptor):
     coming from the hub digest payload
     """
 
-    if TYPE_CHECKING:
-        parent: "DeviceDescriptor"
-        digest: mt.hub.Digest_SubDevice
-        id: Final[str]
+    _Attr = Descriptor._Attr
 
-        _DYNAMIC_ATTRS: ClassVar[Mapping[str, tuple[bool, Callable[[Self], Any]]]]
+    if TYPE_CHECKING:
+        parent: Final["DeviceDescriptor"]
+        digest: mt.hub.Digest_SubDevice
+
         key_digest: str
         """Parses the subdevice dict from the hub digest to identify it's 'type'.
         Raises StopIteration if unable to find a valid digest key."""
@@ -677,12 +744,11 @@ class SubDeviceDescriptor(Descriptor):
             return _self.key_digest
 
     _DYNAMIC_ATTRS = {
-        mc.KEY_TYPE: (
-            False,
+        mc.KEY_ID: _Attr(lambda _self: _self.digest[mc.KEY_ID]),
+        mc.KEY_TYPE: _Attr(
             lambda _self: SubDeviceDescriptor._infer_type_from_digest(_self),
         ),
-        "key_digest": (
-            False,
+        "key_digest": _Attr(
             lambda _self: SubDeviceDescriptor.get_key_digest(_self.digest),
         ),
     }
@@ -690,14 +756,12 @@ class SubDeviceDescriptor(Descriptor):
     __slots__ = (
         "parent",
         "digest",
-        "id",
         *(set(_DYNAMIC_ATTRS.keys()) - set(Descriptor.__slots__)),
     )
 
     def __init__(self, parent: "DeviceDescriptor", digest: "mt.hub.Digest_SubDevice"):
         self.parent = parent
         self.digest = digest
-        self.id = digest[mc.KEY_ID]
 
     def update(self, digest: "mt.hub.Digest_SubDevice"):
         self.digest = digest
@@ -732,12 +796,14 @@ class DeviceDescriptor(Descriptor):
     Describes general device properties/configuration as extracted from Appliance.System.All/Ability.
     """
 
+    _Attr = Descriptor._Attr
+
     if TYPE_CHECKING:
 
-        _DYNAMIC_ATTRS: ClassVar[Mapping[str, tuple[bool, Callable[[Self], Any]]]]
+        # _DYNAMIC_ATTRS: ClassVar[Mapping[str, tuple[bool, Callable[[Self], Any]]]]
 
         payload: mt.JsonDict
-        channels: Final[Sequence[int]]
+        channels: Final[Collection[int]]
         # cached accessors to native keys in Appliance.System.All payload
         all: mt.system.All
         ability: mt.JsonMapping
@@ -749,7 +815,6 @@ class DeviceDescriptor(Descriptor):
         online: mt.system.Online
         type: str
         subType: str
-        uuid: str
         macAddress: str
         macAddress_fmt: str
         innerIp: str | None
@@ -765,97 +830,98 @@ class DeviceDescriptor(Descriptor):
         # devices with additional mcu firmware
         mcu: mt.mcu.Firmware | mt.JsonDict | None
 
-    SINGLE_CHANNEL = (0,)
-    TYPE_CHANNELS_MAP = {
-        # some lookup when digest euristic parsing doesn't work
-        mc.RefossModel.em06.name: (1, 2, 3, 4, 5, 6),
-        mc.TYPE_HP110A: SINGLE_CHANNEL,  # Mp3 player/light device (Smart Cherub)
-        mc.TYPE_MFC100: (
-            2,
-        ),  # This device is tricky since it exposes features on different channels
-        "mrs100": SINGLE_CHANNEL,
-        mc.TYPE_MS600: SINGLE_CHANNEL,
-        "mts300": SINGLE_CHANNEL,
-    }
-
+    _ATTR_RESET_PAYLOAD = (mc.KEY_PAYLOAD,)
     _DYNAMIC_ATTRS = {
-        mc.KEY_ALL: (True, lambda _self: _self.payload.get(mc.KEY_ALL, mn.EMPTY_DICT)),
-        mc.KEY_ABILITY: (
-            True,
+        mc.KEY_ID: _Attr(lambda _self: _self.hardware[mc.KEY_UUID]),
+        mc.KEY_ALL: _Attr(
+            lambda _self: _self.payload.get(mc.KEY_ALL, mn.EMPTY_DICT),
+            _ATTR_RESET_PAYLOAD,
+        ),
+        mc.KEY_ABILITY: _Attr(
             lambda _self: _self.payload.get(mc.KEY_ABILITY, mn.EMPTY_DICT),
+            _ATTR_RESET_PAYLOAD,
         ),
-        mc.KEY_DIGEST: (
-            True,
+        mc.KEY_DIGEST: _Attr(
             lambda _self: _self.all.get(mc.KEY_DIGEST, mn.EMPTY_DICT),
+            _ATTR_RESET_PAYLOAD,
         ),
-        mc.KEY_CONTROL: (
-            True,
+        mc.KEY_CONTROL: _Attr(
             lambda _self: _self.all.get(mc.KEY_CONTROL, mn.EMPTY_DICT),
+            _ATTR_RESET_PAYLOAD,
         ),
-        mc.KEY_SYSTEM: (
-            True,
+        mc.KEY_SYSTEM: _Attr(
             lambda _self: _self.all.get(mc.KEY_SYSTEM, mn.EMPTY_DICT),
+            _ATTR_RESET_PAYLOAD,
         ),
-        mc.KEY_HARDWARE: (
-            True,
+        mc.KEY_HARDWARE: _Attr(
             lambda _self: _self.system.get(mc.KEY_HARDWARE, mn.EMPTY_DICT),
+            _ATTR_RESET_PAYLOAD,
         ),
-        mc.KEY_FIRMWARE: (
-            True,
+        mc.KEY_FIRMWARE: _Attr(
             lambda _self: _self.system.get(mc.KEY_FIRMWARE, mn.EMPTY_DICT),
+            _ATTR_RESET_PAYLOAD,
         ),
-        mc.KEY_ONLINE: (
-            True,
+        mc.KEY_ONLINE: _Attr(
             lambda _self: _self.system.get(mc.KEY_ONLINE, mn.EMPTY_DICT),
+            _ATTR_RESET_PAYLOAD,
         ),
-        mc.KEY_TYPE: (
-            False,
-            lambda _self: _self.hardware.get(mc.KEY_TYPE, mc.MANUFACTURER),
+        mc.KEY_TYPE: _Attr(
+            lambda _self: _self.hardware.get(mc.KEY_TYPE, mc.MANUFACTURER)
         ),
-        mc.KEY_SUBTYPE: (
-            False,
-            lambda _self: _self.hardware.get(mc.KEY_SUBTYPE, mc.KEY_),
+        mc.KEY_SUBTYPE: _Attr(
+            lambda _self: _self.hardware.get(mc.KEY_SUBTYPE, mc.KEY_)
         ),
-        "hw_version": (False, lambda _self: _self.hardware.get(mc.KEY_VERSION)),
-        mc.KEY_UUID: (False, lambda _self: _self.hardware.get(mc.KEY_UUID)),
-        mc.KEY_MACADDRESS: (
-            False,
-            lambda _self: _self.hardware.get(mc.KEY_MACADDRESS, mc.KEY_),
+        "hw_version": _Attr(
+            lambda _self: _self.hardware.get(mc.KEY_VERSION), _ATTR_RESET_PAYLOAD
         ),
-        "macAddress_fmt": (False, lambda _self: fmt_macaddress(_self.macAddress)),
-        mc.KEY_INNERIP: (True, lambda _self: _self.firmware.get(mc.KEY_INNERIP)),
-        mc.KEY_USERID: (True, lambda _self: str(_self.firmware.get(mc.KEY_USERID))),
-        "fw_version": (True, lambda _self: _self.firmware.get(mc.KEY_VERSION)),
-        mc.KEY_TIME: (True, lambda _self: _self.system.get(mc.KEY_TIME, mn.EMPTY_DICT)),
-        mc.KEY_TIMEZONE: (True, lambda _self: _self.time.get(mc.KEY_TIMEZONE)),
-        "is_hub": (False, lambda _self: mc.KEY_HUB in _self.digest),
-        "subdevices": (
-            True,
+        "fw_version": _Attr(
+            lambda _self: _self.firmware.get(mc.KEY_VERSION), _ATTR_RESET_PAYLOAD
+        ),
+        mc.KEY_MACADDRESS: _Attr(
+            lambda _self: _self.hardware.get(mc.KEY_MACADDRESS, mc.KEY_)
+        ),
+        "macAddress_fmt": _Attr(lambda _self: fmt_macaddress(_self.macAddress)),
+        mc.KEY_INNERIP: _Attr(
+            lambda _self: _self.firmware.get(mc.KEY_INNERIP), _ATTR_RESET_PAYLOAD
+        ),
+        mc.KEY_USERID: _Attr(
+            lambda _self: str(_self.firmware.get(mc.KEY_USERID)), _ATTR_RESET_PAYLOAD
+        ),
+        mc.KEY_TIME: _Attr(
+            lambda _self: _self.system.get(mc.KEY_TIME, mn.EMPTY_DICT),
+            _ATTR_RESET_PAYLOAD,
+        ),
+        mc.KEY_TIMEZONE: _Attr(
+            lambda _self: _self.time.get(mc.KEY_TIMEZONE), _ATTR_RESET_PAYLOAD
+        ),
+        "is_hub": _Attr(lambda _self: mc.KEY_HUB in _self.digest),
+        "subdevices": _Attr(
             lambda _self: (
                 [
                     SubDeviceDescriptor(_self, sd)
                     for sd in _self.digest[mc.KEY_HUB][mc.KEY_SUBDEVICE]
                 ]
             ),
+            _ATTR_RESET_PAYLOAD,
         ),
-        "server": (
-            True,
+        "server": _Attr(
             lambda _self: HostAddress(
                 _self.firmware[mc.KEY_SERVER],
                 get_port_safe(_self.firmware, mc.KEY_PORT),
             ),
+            _ATTR_RESET_PAYLOAD,
         ),
-        "secondServer": (
-            True,
+        "secondServer": _Attr(
             lambda _self: HostAddress(
                 _self.firmware[mc.KEY_SECONDSERVER],
                 get_port_safe(_self.firmware, mc.KEY_SECONDPORT),
             ),
+            _ATTR_RESET_PAYLOAD,
         ),
     }
 
     __slots__ = (
-        "payload",
+        mc.KEY_PAYLOAD,
         "channels",
         "mcu",
         *(set(_DYNAMIC_ATTRS.keys()) - set(Descriptor.__slots__)),
@@ -863,22 +929,17 @@ class DeviceDescriptor(Descriptor):
 
     def __init__(self, payload: "mt.JsonDict"):
         self.payload = payload
-        # infer supported channels from device type
-        device_type = self.type
-        for _type, _channels in DeviceDescriptor.TYPE_CHANNELS_MAP.items():
-            if device_type.startswith(_type):
-                self.channels = _channels
-                break
-        else:
+        try:
+            self.channels = self.parameters["channels"]
+        except KeyError:
             # infer from digest payload
-            _channels = set()
+            self.channels = _channels = set[int]()
 
             def _search_channels(d: "mt.JsonMapping"):
-                try:
-                    channel = d[mc.KEY_CHANNEL]
-                    if isinstance(channel, int):
-                        _channels.add(channel)
-                except Exception:
+                channel = d.get(mc.KEY_CHANNEL)
+                if type(channel) is int:
+                    _channels.add(channel)
+                else:
                     for _value in d.values():
                         _value_type = type(_value)
                         if _value_type is dict:
@@ -889,7 +950,6 @@ class DeviceDescriptor(Descriptor):
                                     _search_channels(item)
 
             _search_channels(self.digest)
-            self.channels = tuple(_channels)
 
         # mcu firmware info need to be filled at runtime when/if needed by querying
         # firmware namespaces. When 'None' it means we have no mcu upgrade needs while
@@ -903,15 +963,12 @@ class DeviceDescriptor(Descriptor):
 
     def update(self, payload: "mt.JsonMapping"):
         self.payload.update(payload)
-        self._reset()
+        self.reset(mc.KEY_PAYLOAD)
 
-    def update_time(self, p_time: "mt.system.Time"):
-        self.system[mc.KEY_TIME] = p_time
-        for key in (mc.KEY_TIME, mc.KEY_TIMEZONE):
-            try:
-                delattr(self, key)
-            except AttributeError:
-                pass
+    def update_time(self, time: "mt.system.Time"):
+        self.system[mc.KEY_TIME] = time
+        self.time = time
+        self.timezone = time.get(mc.KEY_TIMEZONE)
 
     @property
     def servers(self):
@@ -949,7 +1006,7 @@ class DeviceDescriptor(Descriptor):
                     latest_version.get(mc.KEY_DESCRIPTION),
                 )
         except Exception as e:
-            return None, None, None
+            return self.fw_version, None, None
 
     @override
     def get_upgrade_payload(

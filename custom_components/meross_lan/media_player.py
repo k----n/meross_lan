@@ -34,6 +34,7 @@ class Mp3Player(ParserEntity, media_player.MediaPlayerEntity):
 
     # HA core entity attributes:
     _attr_device_class = media_player.MediaPlayerDeviceClass.SPEAKER
+    _attr_name = None
     _attr_media_content_type = MediaType.MUSIC
     _attr_supported_features = (
         MediaPlayerEntityFeature.VOLUME_MUTE
@@ -53,7 +54,7 @@ class Mp3Player(ParserEntity, media_player.MediaPlayerEntity):
         "state",
         "volume_level",
     )
-    __slots__ = ParserEntity._calc_slots()
+    __slots__ = ParserEntity._calc_slots(*_AUTO_INIT)
 
     def set_unavailable(self):
         self.is_volume_muted = None

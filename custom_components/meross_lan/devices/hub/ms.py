@@ -99,6 +99,7 @@ class gs559(SensorSubDevice, EnumParser):
     }
 
     _AUTO_DESTROY = ENTITY_DEFS.keys()
+    __slots__ = SensorSubDevice._calc_slots(*_AUTO_DESTROY, bases=(EnumParser,))
 
     def __init__(self, descriptor: "SubDeviceDescriptor", hub: "Hub", /, **kwargs):
         SensorSubDevice.__init__(
@@ -108,7 +109,7 @@ class gs559(SensorSubDevice, EnumParser):
             unique_id=f"{hub.id}_{descriptor.id}_status",  # LEGACY
             **kwargs,
         )
-        for key, entity_def in self.__class__.ENTITY_DEFS.items():
+        for key, entity_def in self.ENTITY_DEFS.items():
             setattr(self, key, entity_def(self))
         Button(self, async_press=self.async_mute, name="Mute")
         Button(self, async_press=self.async_test, name="Test")
@@ -180,6 +181,7 @@ class ms100(SensorSubDevice):
     TEMPERATURE_ARGS = SensorParser.TEMPERATURE_ARGS | {"device_scale": 10}
 
     _AUTO_DESTROY = ("sensor_temperature", "sensor_humidity")
+    __slots__ = SensorSubDevice._calc_slots(*_AUTO_DESTROY)
 
     def __init__(self, descriptor: "SubDeviceDescriptor", hub: "Hub", /, **kwargs):
         SensorSubDevice.__init__(self, descriptor, hub, **kwargs)
@@ -311,19 +313,16 @@ class ms130(ms100):
         KEY_MS130CFG: {
             KEY_BL: {
                 KEY_BRI: SelectParser.DEF(
-                    entity_key=f"{mn.Appliance_Config_DeviceCfg.slug}__{KEY_MS130CFG}_{KEY_BL}_{KEY_BRI}",
                     name="Backlight brightness",
                     options_map={1: "Low", 2: "Medium", 3: "High"},
                 ),
                 KEY_LV: NumberParser.DEF(
-                    entity_key=f"{mn.Appliance_Config_DeviceCfg.slug}__{KEY_MS130CFG}_{KEY_BL}_{KEY_LV}",
                     name="Backlight level",
                     native_min_value=1,
                     native_max_value=18,
                     native_step=1,
                 ),
                 KEY_SLEEP: NumberParser.DEF(
-                    entity_key=f"{mn.Appliance_Config_DeviceCfg.slug}__{KEY_MS130CFG}_{KEY_BL}_{KEY_SLEEP}",
                     name="Backlight sleep",
                     device_class=NumberParser.DeviceClass.DURATION,
                     native_unit_of_measurement=mlc.hac.UnitOfTime.SECONDS,
@@ -390,6 +389,8 @@ class ms200(SensorSubDevice, BinarySensorParser):
     _INIT_key_value = BinarySensorParser.KeyValue(mc.KEY_STATUS)
     _attr_device_class = BinarySensorParser.DeviceClass.WINDOW
 
+    __slots__ = SensorSubDevice._calc_slots(bases=(BinarySensorParser,))
+
     @cached_property
     def unique_id(self) -> str | None:
         return f"{self.parent.id}_{self.id}_window"
@@ -399,6 +400,8 @@ class ms400(SensorSubDevice, BinarySensorParser):
     NS_HUB = (mn_h.Appliance_Hub_Sensor_WaterLeak,)
     _INIT_key_value = BinarySensorParser.KeyValue(mc.KEY_LATESTWATERLEAK)
     _attr_device_class = BinarySensorParser.DeviceClass.SAFETY
+
+    __slots__ = SensorSubDevice._calc_slots(bases=(BinarySensorParser,))
 
     @cached_property
     def unique_id(self) -> str | None:

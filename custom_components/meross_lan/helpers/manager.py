@@ -28,6 +28,7 @@ from ..merossclient.obfuscate import (
     ObfuscateMap,
 )
 from ..merossclient.protocol.message import json_dumps
+from ..merossclient.protocol.namespaces import EMPTY_DICT
 
 if TYPE_CHECKING:
     import io
@@ -44,7 +45,7 @@ if TYPE_CHECKING:
     )
 
     from homeassistant.config_entries import ConfigEntry
-    from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+    from homeassistant.core import HomeAssistant
     from homeassistant.helpers.device_registry import DeviceInfo
     from homeassistant.helpers.entity_platform import EntityPlatform
 
@@ -76,10 +77,11 @@ class ConfigEntryManager(logging.Loggable):
     A MerossCloudProfile and the 'MQTTHub'.
     """
 
-    if TYPE_CHECKING:
+    ADD_ENTITIES_DELAY = 0.5
+    """Delay (seconds) before registering dynamically created entities so that the ones
+    created in the same polling cycle are batched together (see add_entity)."""
 
-        class DeviceEntryIdType(TypedDict):
-            identifiers: set[tuple[str, str]]
+    if TYPE_CHECKING:
 
         ROOT_LOGGER: Final[logging._Logger]
 
@@ -97,16 +99,15 @@ class ConfigEntryManager(logging.Loggable):
         This will be used to lazily forward them to the right platform.
         This is needed because 'dynamic' entities are mostly created in sync code
         while platform setup need to be correctly serialized."""
+        _add_entities_lock: Final[asyncio.Lock]
         logger: logging._Logger
         is_connected: Final[
             bool
         ]  # BEWARE: this property could mixin with AbstractClient in Device
         """Indicates if the manager is 'online' i.e. active (connected to device/cloud)."""
-        _issues: set[str]  # BEWARE: on demand attribute
         _trace_file: io.TextIOWrapper | None
         _trace_future: asyncio.Future | None
         _trace_data: list | None
-        _entry_update_listener_unsub: CALLBACK_TYPE
 
         class Args(logging.Loggable.Args):
             pass
@@ -127,13 +128,12 @@ class ConfigEntryManager(logging.Loggable):
         "entities",
         "entities_iterable",
         "added_entities",
+        "_add_entities_lock",
         "logger",
         "is_connected",
-        "_issues",
         "_trace_file",
         "_trace_future",
         "_trace_data",
-        "_entry_update_listener_unsub",
     )
 
     def __init__(
@@ -159,6 +159,7 @@ class ConfigEntryManager(logging.Loggable):
         self.entities = {}
         self.entities_iterable = self.entities.values()
         self.added_entities = None
+        self._add_entities_lock = asyncio.Lock()
         self.is_connected = self._INIT_is_connected
         self._trace_file = None
         self._trace_future = None
@@ -228,12 +229,17 @@ class ConfigEntryManager(logging.Loggable):
 
     def get_device_entry_info(self, index_value, /) -> "DeviceInfo | None":
         """
-        Return the DeviceRegistry entry for a given channel (if any).
+        Return the DeviceInfo for a given channel/index (if any).
         By default this returns self.device_entry but derived classes
         (like Hub) could override this to return different entries
         for different channels.
         """
         return None
+
+    def get_or_create_device_entry(self, device_info: "DeviceInfo"):
+        return self.parent.get_or_create_device_entry(
+            self.config_entry.entry_id, device_info
+        )
 
     async def async_setup_entry(
         self, hass: "HomeAssistant", config_entry: "ConfigEntry", /
@@ -251,13 +257,11 @@ class ConfigEntryManager(logging.Loggable):
             # no CONF_TRACE key and/or no config_entry.entry_id...no tracing configured
             pass
 
-        await hass.config_entries.async_forward_entry_setups(
-            config_entry, set(entity.PLATFORM for entity in self.entities_iterable)
-        )
-        self.added_entities = {}
-        self._entry_update_listener_unsub = config_entry.add_update_listener(
-            self.entry_update_listener
-        )
+        self.added_entities = EMPTY_DICT
+        async with self._add_entities_lock:
+            await hass.config_entries.async_forward_entry_setups(
+                config_entry, set(entity.PLATFORM for entity in self.entities_iterable)
+            )
         # create diagnostics after platform loading since Diagnostic entities are always
         # dynamically registering themselves
         if self.config.get(CONF_CREATE_DIAGNOSTIC_ENTITIES):
@@ -271,8 +275,6 @@ class ConfigEntryManager(logging.Loggable):
         ):
             return False
         try:
-            self._entry_update_listener_unsub()
-            del self._entry_update_listener_unsub
             await self.async_shutdown()
             self.platforms.clear()
             self.added_entities = None
@@ -293,30 +295,6 @@ class ConfigEntryManager(logging.Loggable):
             self.config_entry.entry_id,
         )
 
-    async def entry_update_listener(
-        self, hass: "HomeAssistant", config_entry: "ConfigEntry", /
-    ):
-        old_config = self.config
-        config = self.config = config_entry.data  # type: ignore[assignment]
-        self.key = config.get(CONF_KEY) or ""
-        self.obfuscate = config.get(CONF_OBFUSCATE, True)
-        self.configure_logger()
-        if self.isEnabledFor(self.VERBOSE):
-            args = (old_config, config)
-            self.logger._log(
-                self.VERBOSE,
-                "Config updated: old=%s new=%s",
-                (
-                    tuple(str(OBFUSCATE_DICT(_c)) for _c in args)
-                    if self.obfuscate
-                    else args
-                ),
-            )
-        if config.get(CONF_CREATE_DIAGNOSTIC_ENTITIES):
-            await self.async_create_diagnostic_entities()
-        else:
-            await self.async_destroy_diagnostic_entities()
-
     async def async_create_diagnostic_entities(self, /):
         """Dynamically create some diagnostic entities depending on configuration"""
         pass
@@ -336,7 +314,13 @@ class ConfigEntryManager(logging.Loggable):
     def add_entity[_T: "Entity"](self, entity: _T):  # type: ignore
         if not self.added_entities:
             self.added_entities = {entity.PLATFORM: [entity]}
-            self.schedule_callback(0, self._async_check_add_entities)
+            # Dynamically adding entities typically happens while parsing device messages.
+            # Since in a polling cycle we might have multiple of this call maybe interleaved by
+            # async code (due to multiple requests sent in the same poll cycle) we give a bit of
+            # delay to the callback invocation so that we don't repeatedly schedule it back-to-back.
+            self.schedule_callback(
+                self.ADD_ENTITIES_DELAY, self._async_check_add_entities
+            )
         else:
             try:
                 self.added_entities[entity.PLATFORM].append(entity)
@@ -344,15 +328,23 @@ class ConfigEntryManager(logging.Loggable):
                 self.added_entities[entity.PLATFORM] = [entity]
 
     async def _async_check_add_entities(self, /):
-        assert self.added_entities
-        for platform, entities in self.added_entities.items():
-            try:
-                await self.platforms[platform].async_add_entities(entities)
-            except KeyError:
-                await self.parent.config_entries.async_forward_entry_setups(
-                    self.config_entry, (platform,)
-                )
-        self.added_entities.clear()
+        added_entities = self.added_entities
+        self.added_entities = EMPTY_DICT
+        assert added_entities
+        # Serialize for the unlikely case where this could be overlapped
+        async with self._add_entities_lock:
+            for platform, entities in added_entities.items():
+                # entities might have been already added by platform_setup_entry
+                # (i.e. created while the platform was being forwarded)
+                entities = [entity for entity in entities if not entity.platform]
+                if not entities:
+                    continue
+                if entity_platform := self.platforms.get(platform):
+                    await entity_platform.async_add_entities(entities)
+                else:
+                    await self.parent.config_entries.async_forward_entry_setups(
+                        self.config_entry, (platform,)
+                    )
 
     def create_issue(
         self,
@@ -364,12 +356,14 @@ class ConfigEntryManager(logging.Loggable):
         translation_placeholders: dict[str, str] | None = None,
     ):
         issue_id = f"{issue_key}.{self.id}.{issue_subkey}"
-        try:
-            issues = self._issues
-            if issue_id in issues:
-                return
-        except AttributeError:
-            issues = self._issues = set()
+        ir = self.parent.issue_registry
+        if ir.async_get_issue(mlc.DOMAIN, issue_id):
+            return
+        kwargs = (
+            {"config_entry_id": self.config_entry.entry_id}
+            if mlc.HA_VERSION >= (2026, 11)
+            else {}
+        )
         self.parent.issue_registry.async_get_or_create(
             mlc.DOMAIN,
             issue_id,
@@ -379,19 +373,13 @@ class ConfigEntryManager(logging.Loggable):
             severity=severity,
             translation_key=issue_key,
             translation_placeholders=translation_placeholders,
+            **kwargs,
         )
-        issues.add(issue_id)
-
-    def remove_issue_id(self, issue_id: str, /):
-        try:
-            self._issues.remove(issue_id)
-            self.parent.issue_registry.async_delete(mlc.DOMAIN, issue_id)
-        except (AttributeError, KeyError):
-            # either no _issues attr or issue_id not in set
-            return
 
     def remove_issue(self, issue_key: str, issue_subkey: str = "", /):
-        self.remove_issue_id(f"{issue_key}.{self.id}.{issue_subkey}")
+        self.parent.issue_registry.async_delete(
+            mlc.DOMAIN, f"{issue_key}.{self.id}.{issue_subkey}"
+        )
 
     def create_notification(
         self,

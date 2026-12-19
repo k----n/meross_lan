@@ -10,6 +10,12 @@ from typing import TYPE_CHECKING, final, overload, override
 from homeassistant.helpers import entity, restore_state
 from homeassistant.helpers.entity_platform import async_get_current_platform
 
+try:
+    # HA 2026.12+: 'Undefined' sentinel (UNDEFINED/UndefinedType deprecated, removal in 2027.12)
+    from homeassistant.helpers.typing import Undefined as UNDEFINED
+except ImportError:
+    from homeassistant.helpers.typing import UNDEFINED
+
 from .. import const as mlc
 from ..merossclient.device import handler
 from ..merossclient.logging import Loggable
@@ -91,7 +97,7 @@ class Entity(Loggable, entity.Entity if TYPE_CHECKING else object):
         is_diagnostic: bool
         """Tells if this entity has been created as part of the 'create_diagnostic_entities' config"""
 
-        id: Final[str | int | mn.Namespace]  # type: ignore[override]
+        id: Final[str | int]  # type: ignore[override]
         parent: Final[ConfigEntryManager]  # type: ignore[override]
         _INIT_entity_key: ClassVar[str | None]
         entity_key: Final[str | None]
@@ -166,15 +172,18 @@ class Entity(Loggable, entity.Entity if TYPE_CHECKING else object):
         """
         # FIXME: generalize automatic entity_key generation for this pattern:
         # entity_key=f"{ns.slug}__{key_value}",
-
-        entity_key = kwargs.pop("entity_key", self.__class__._INIT_entity_key)
+        # TODO: reconsider this 'polimorphic' initializer. The concept of 'sibling' initialization
+        # was introduced in order to reduce the kwargs overhead but this looks messy
+        entity_key = kwargs.pop("entity_key", self._INIT_entity_key)
         if len(args) == 1:
+            # assert entity_key
             sibling: "Entity.Sibling" = args[0]
             parent = sibling.parent
             self.device_info = sibling.device_info
             # intercept 'index' kwarg used by NamespaceParser mixin
             # eventually provide that by forwarding the sibling one
             index = kwargs.setdefault("index", sibling.index)
+            id = f"{index.slug}_{entity_key}" if index else entity_key
         else:
             id, parent = args
             # We're receiving either the channel or the subdevice id in this 'id' variable and
@@ -183,16 +192,15 @@ class Entity(Loggable, entity.Entity if TYPE_CHECKING else object):
                 self.device_info = kwargs.pop("device_info")
             except KeyError:
                 self.device_info = parent.get_device_entry_info(id)
-            try:
-                # don't pop...NamespaceParser (when mixed-in) will use it
-                index = kwargs["index"]  # type: ignore
-            except KeyError:
-                index = Entity.index  # should be 'none' though
-
-        if index:
-            id = f"{index.slug}_{entity_key}" if entity_key else index.slug
-        else:
-            id = entity_key
+            # don't pop "index": NamespaceParser (when mixed-in) will use it
+            index = kwargs.get("index", Entity.index)
+            if index:
+                id = f"{index.slug}_{entity_key}" if entity_key else index.slug
+            elif id:
+                if entity_key:
+                    id = f"{id}_{entity_key}"
+            else:
+                id = entity_key
 
         assert (
             id not in parent.entities
@@ -221,7 +229,7 @@ class Entity(Loggable, entity.Entity if TYPE_CHECKING else object):
         # simple setting of HA core attributes if provided in kwargs
         # else fallback to HA core mechanics
         for _attr in tuple(
-            _attr for _attr in kwargs if _attr in self.__class__.HA_ENTITY_ATTRIBUTES
+            _attr for _attr in kwargs if _attr in self.HA_ENTITY_ATTRIBUTES
         ):
             setattr(self, _attr, kwargs.pop(_attr))
         super().__init__(id, parent, **kwargs)
@@ -247,14 +255,10 @@ class Entity(Loggable, entity.Entity if TYPE_CHECKING else object):
         # This way we could maybe get rid of entity_key
         return f"{self.parent.id}_{self.id}"
 
-    @override
-    def _name_internal(
-        self,
-        device_class_name: str | None,
-        platform_translations: dict[str, str],
-    ) -> str | entity.UndefinedType | None:
-        name = super()._name_internal(device_class_name, platform_translations)
-        if (name is entity.UNDEFINED) and (entity_key := self.entity_key):
+    @cached_property
+    def name(self):
+        name = entity.Entity.name.func(self)
+        if (name is UNDEFINED) and (entity_key := self.entity_key):
             entity_key_split = entity_key.split("_")
             if len(entity_key_split) > 2:
                 # For 'new style' entity_key(s) in the order of 'ns_slug__key_value' we want to use
@@ -341,9 +345,23 @@ class Entity(Loggable, entity.Entity if TYPE_CHECKING else object):
 
 
 class ParserEntity(handler.NamespaceParser, Entity):
-    """Base class for entities directly linked to a device and not to a namespace.
-    This is actually not used that much since most of the entities are linked to namespaces but it can be useful
-    for some 'general' entities like 'DeviceInfo' or so."""
+    """Base class for entities where the state is a function of a specific Namespace i.e. these entities
+    represent state from a device 'data point' (or more data points when the entity is more complex
+    than representing a single value).
+    Plain 'Entity' and their child classes (not mixed-in with any Parser-like descendant)
+    are generally used to implement entities where the state is not directly sourced
+    from a Namespace. For example the 'ProtocolSensor' or other utility features of meross_lan.
+    The main difference between ParserEntity and plain Entity is the behavior at device disconnection:
+    Since the value of the 'ParserEntity' is strictly dependant on data from the device, on disconnection
+    the entity is set as 'unavailable' and internal state is 'fully' cleaned.
+    For 'Entity' instead, availability could be conditional (some entities are always available even
+    if device disconnected) but also, the state is not being cleared since in general, these entities
+    carry a state which is not stored in the device (might be an 'EmulatedNumber') and we don't want to
+    loose it on disconnection.
+    On re-connection 'ParserEntity' is internally marked as available but the effective HA state machine
+    flushing is done only when the relevant payload is received/parsed. 'Entity' only implementation will
+    instead flush the current (old) state as soon as the device reconnects (if they were disconnected)
+    """
 
     if TYPE_CHECKING:
         parent: Final[Device]  # type: ignore[override]
@@ -371,7 +389,7 @@ class ParserEntity(handler.NamespaceParser, Entity):
     @override
     def set_unavailable(self):
         self.available = False
-        self.ns_value = self.__class__._INIT_ns_value
+        self.ns_value = self._INIT_ns_value
         self.flush_state()
 
 
@@ -384,12 +402,25 @@ class ValueParser(handler.ValueParser, ParserEntity):
 
     if TYPE_CHECKING:
 
+        ENTITY_KEY_DEFAULT: Final[str]
+
         type InitArgs = ParserEntity.InitArgs
 
         class Args(ParserEntity.Args, handler.ValueParser.Args):
             pass
 
-        def __init__(self, *args: *InitArgs, **kwargs: Unpack[Args]): ...
+    ENTITY_KEY_DEFAULT = "__default"
+    _INIT_entity_key = ENTITY_KEY_DEFAULT
+
+    def __init__(self, *args: *InitArgs, **kwargs: Unpack[Args]):
+        if ("entity_key" not in kwargs) and (
+            self._INIT_entity_key is self.ENTITY_KEY_DEFAULT
+        ):
+            # provide a 'regular' rule-based entity_key
+            ns = kwargs.get("ns") or self._INIT_ns
+            key_value = kwargs.get("key_value") or self._INIT_key_value
+            kwargs["entity_key"] = f"{ns.slug}__{key_value}"
+        super().__init__(*args, **kwargs)
 
     @override
     def update_device_value(self, device_value, /) -> bool | None:
@@ -423,7 +454,7 @@ class NumericEntity(Entity):
     # be done by str value despite the fact numbers and sensors each defines their own enums.
     HA_ENTITY_ATTRIBUTES = Entity.HA_ENTITY_ATTRIBUTES + ("native_unit_of_measurement",)
     _AUTO_INIT = ("native_value",)
-    __slots__ = ("native_value",)
+    __slots__ = _AUTO_INIT
 
     def update_native_value(self, native_value: int | float | None, /):
         if self.native_value != native_value:
@@ -457,17 +488,29 @@ class NumericParser(ValueParser, NumericEntity):
         type InitArgs = ValueParser.InitArgs
 
         class Args(ValueParser.Args, NumericEntity.Args):
+            ns_value: NotRequired[int | float]  # Override
             device_scale: NotRequired[int | float]
 
     _INIT_device_scale = 1
     _AUTO_INIT = ("device_scale",)
 
     def __init__(self, *args: "*InitArgs", **kwargs: "Unpack[Args]"):
-        try:
-            kwargs["native_value"] = kwargs["ns_value"] / kwargs.get("device_scale", self._INIT_device_scale)  # type: ignore
-        except KeyError:
-            pass
+        if "ns_value" in kwargs:
+            try:
+                kwargs["native_value"] = kwargs["ns_value"] / kwargs.get(
+                    "device_scale", self._INIT_device_scale
+                )
+            except TypeError:
+                # at init time we might prefer discard any 'contaminated' ns_value since it usually
+                # comes from device payloads and we'd better not trust that...better an unitialized entity
+                # than a crash at load time.
+                pass
         super().__init__(*args, **kwargs)
+
+    @override
+    def set_unavailable(self):
+        self.native_value = None
+        super().set_unavailable()
 
     @override
     def update_device_value(self, device_value: int | float, /):
@@ -493,7 +536,7 @@ class BinaryEntity(Entity):
         def __init__(self, *args: *InitArgs, **kwargs: Unpack[Args]): ...
 
     _AUTO_INIT = ("is_on",)
-    __slots__ = ("is_on",)
+    __slots__ = _AUTO_INIT
 
     def update_boolean_value(self, is_on: "Any", /) -> bool | None:
         if self.is_on != is_on:
@@ -515,23 +558,18 @@ class BinaryParser(handler.BooleanParser, ValueParser, BinaryEntity):
         @classmethod
         def DEF(cls, **kwargs: Unpack[Args]) -> type[Self]: ...
 
+    __slots__ = handler.BooleanParser._calc_slots(bases=(ValueParser, BinaryEntity))
+
     def __init__(self, *args: "*InitArgs", **kwargs: "Unpack[Args]"):
         # This is due for entities which are created after entry setup when device is already loaded
         # and we want to flush the initial state during HA entry adding (which happens in Entity constructor)
         # without having to flush twice (UNKNOWN -> device state).
-        try:
-            # if ns_value is not provided this code is unnecessary and
-            # the eventual other arguments will be managed by bases.
-            self.ns_value = kwargs.pop("ns_value")
-            self.value_on = kwargs.pop("value_on", self._INIT_value_on)
-            self.value_off = kwargs.pop("value_off", self._INIT_value_off)
-            match self.ns_value:
-                case self.value_on:
-                    kwargs["is_on"] = True
-                case self.value_off:
-                    kwargs["is_on"] = False
-        except KeyError:
-            pass
+        if "ns_value" in kwargs:
+            ns_value = kwargs["ns_value"]
+            if ns_value == kwargs.get("value_on", self._INIT_value_on):
+                kwargs["is_on"] = True
+            elif ns_value == kwargs.get("value_off", self._INIT_value_off):
+                kwargs["is_on"] = False
         super().__init__(*args, **kwargs)
 
     def set_unavailable(self):
@@ -563,11 +601,23 @@ class ToggleXParser(BinaryEntity, ParserEntity):
         class Args(BinaryEntity.Args, ParserEntity.Args):
             pass
 
-    __slots__ = ("handler_togglex",)
+    __slots__ = ParserEntity._calc_slots("handler_togglex", bases=(BinaryEntity,))
 
     def __init__(self, *args: "*InitArgs", **kwargs: "Unpack[Args]"):
         super().__init__(*args, **kwargs)
-        self.handler_togglex = self.parent.register_togglex_channel(self)
+        try:
+            for togglex_digest in self.parent.descriptor.digest[mc.KEY_TOGGLEX]:
+                if togglex_digest[mc.KEY_CHANNEL] == self.index.value:
+                    self.handler_togglex = self.parent.get_handler(
+                        mn.Appliance_Control_ToggleX
+                    )
+                    self.handler_togglex.register_parser(self)
+                    break
+            else:
+                self.handler_togglex = None
+        except KeyError:
+            # no "togglex" in digest ?
+            self.handler_togglex = None
 
     def _parse_togglex(self, payload: dict, /):
         is_on = bool(payload[mc.KEY_ONOFF])

@@ -81,7 +81,7 @@ class ElectricityXMixin(Emulator if TYPE_CHECKING else object):
     def __init__(self, descriptor: "EmulatorDescriptor", **kwargs):
         super().__init__(descriptor, **kwargs)
 
-        self.payload_electricityx = self.update_namespace_state(
+        self.payload_electricityx = self.init_namespace_state(
             mn.Appliance_Control_ElectricityX,
             Emulator.NSDefaultMode.MixOut,
             [
@@ -142,7 +142,7 @@ class ConsumptionHMixin(Emulator if TYPE_CHECKING else object):
     def __init__(self, descriptor: "EmulatorDescriptor", **kwargs):
         super().__init__(descriptor, **kwargs)
 
-        self.update_namespace_state(
+        self.init_namespace_state(
             mn.Appliance_Control_ConsumptionH,
             Emulator.NSDefaultMode.MixOut,
             [
@@ -154,7 +154,7 @@ class ConsumptionHMixin(Emulator if TYPE_CHECKING else object):
                 for channel in descriptor.channels
             ],
         )
-        if self.descriptor.type.startswith(mc.RefossModel.em06.name):
+        if self.descriptor.type.startswith(mc.TYPE_EM06):
             self.__channel_payload = False
             self._GET_Appliance_Control_ConsumptionH = (
                 self._GET_Appliance_Control_ConsumptionH_em06
@@ -210,15 +210,13 @@ class ConsumptionXMixin(Emulator if TYPE_CHECKING else object):
         # kind of Bind message..we're just interested in validating
         # the server code in meross_lan (it doesn't really check this
         # payload)
-        self.mqtt_publish_push(
+        self.mqtt_publish_push_ns(
             mn.Appliance_Control_ConsumptionConfig,
             {
-                mn.Appliance_Control_ConsumptionConfig.key: {
-                    "voltageRatio": 188,
-                    "electricityRatio": 102,
-                    "maxElectricityCurrent": 11000,
-                    "powerRatio": 0,
-                }
+                "voltageRatio": 188,
+                "electricityRatio": 102,
+                "maxElectricityCurrent": 11000,
+                "powerRatio": 0,
             },
         )
 

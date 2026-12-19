@@ -1,12 +1,12 @@
 """Constants for the Meross IoT local LAN integration."""
 
+from enum import StrEnum
 from typing import TYPE_CHECKING, Final, NotRequired, TypedDict
 
 from homeassistant import const as hac
 
 from .merossclient import cloudapi, logging
-from .merossclient.device.handler import NamespaceHandler
-from .merossclient.protocol import const as mc, namespaces as mn
+from .merossclient.protocol import const as mc
 
 if TYPE_CHECKING:
     from typing import Any, Mapping
@@ -15,6 +15,26 @@ if TYPE_CHECKING:
 DOMAIN: Final = "meross_lan"
 
 HA_VERSION: Final[tuple[int, int]] = (hac.MAJOR_VERSION, hac.MINOR_VERSION)
+
+
+class ConfigEntryType(StrEnum):
+    UNKNOWN = "unknown"
+    DEVICE = "device"
+    PROFILE = "profile"
+    HUB = "hub"
+
+    @staticmethod
+    def get_type_and_id(unique_id: str | None):
+        if unique_id == DOMAIN:
+            return (ConfigEntryType.HUB, None)
+        match (unique_id or ".").split("."):
+            case (device_id,):
+                return (ConfigEntryType.DEVICE, device_id)
+            case ("profile", profile_id):
+                return (ConfigEntryType.PROFILE, profile_id)
+            case _:
+                return (ConfigEntryType.UNKNOWN, None)
+
 
 #########################
 # common ConfigEntry keys
@@ -122,7 +142,7 @@ CONF_POLLING_PERIOD_DEFAULT: Final = 30
 # enable/disable Appliance.Control.Multiple
 CONF_DISABLE_MULTIPLE: Final = "disable_multiple"
 # this is a 'fake' conf used to force-flush
-CONF_TIMESTAMP: Final = mc.KEY_TIMESTAMP
+CONF_TIMESTAMP: Final = mc.KEY_TIMESTAMP  # deprecated
 
 
 class DeviceConfigTypeMinimal(ManagerConfigType):
@@ -142,7 +162,7 @@ class DeviceConfigType(DeviceConfigTypeMinimal, total=False):
     # deprecated -> cloud_key: NotRequired[str | None]
     host: NotRequired[str | None]
     """device host (name or ip address): when empty the device can still use the host address recovered through MQTT payloads"""
-    protocol: NotRequired[str]
+    protocol: NotRequired[str | None]
     """configures the protocol: auto will automatically switch between the available transports"""
     polling_period: NotRequired[int | None]
     """base polling period to query device state"""

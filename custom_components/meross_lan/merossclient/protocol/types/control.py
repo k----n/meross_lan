@@ -1,6 +1,9 @@
 """
 A collection of typing definitions for payloads in Appliance.Control.*
-(excluding Appliance.Control.Sensor.* and Appliance.Control.Thermostat.*)
+excluding:
+- Appliance.Control.Fan.*
+- Appliance.Control.Sensor.*
+- Appliance.Control.Thermostat.*
 """
 
 from . import NotRequired, TypedDict
@@ -86,13 +89,6 @@ class ElectricityX(Electricity):
     factor: float  # power factor (0.0-1.0)
 
 
-class Fan(mt.ChannelPayload):
-    """Appliance.Control.Fan channel payload."""
-
-    speed: int
-    maxSpeed: int
-
-
 class Light(mt.ChannelPayload):
     """Appliance.Control.Light channel payload."""
 
@@ -122,6 +118,12 @@ class Light_Effect(mt.IdPayload):
     member: list[Light_Effect_Member]
 
 
+class PowerRetention(mt.ChannelPayload):
+    """Appliance.Control.PowerRetention channel payload."""
+
+    state: int  # 1: restore after power loss - 2: keep off after power restore
+
+
 class Spray(mt.ChannelPayload):
     """Appliance.Control.Spray channel payload."""
 
@@ -135,6 +137,10 @@ class TempUnit(mt.ChannelPayload):
     """Appliance.Control.TempUnit channel payload."""
 
     tempUnit: int  # 1: Celsius 2: Fahreneit
+
+
+class ToggleX(mt.ChannelOnOff):
+    """Appliance.Control.ToggleX channel payload."""
 
 
 class OverTemp(TypedDict):

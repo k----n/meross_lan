@@ -6,7 +6,6 @@ from unittest import mock
 
 from homeassistant.helpers import device_registry as dr
 import paho.mqtt.client as paho_mqtt
-from pytest_homeassistant.common import flush_store
 
 from custom_components.meross_lan import const as mlc
 from custom_components.meross_lan.helpers.meross_profile import MerossProfile
@@ -35,6 +34,7 @@ def test_get_latest_version_prefers_hardware_train():
     descriptor = SimpleNamespace(
         type="mss110",
         subType="us",
+        fqtype="mss110:us",
         fw_version="4.2.14",
         hw_version="4.0.0",
     )
@@ -146,7 +146,7 @@ async def test_meross_profile(
             connect_calls,
             any_order=True,
         )
-        await flush_store(profile._store)
+        await helpers.flush_store(profile._store)
         # check the store has been persisted with cloudapi fresh device list
         profile_storage_data = hass_storage[tc.MOCK_PROFILE_STORE_KEY]["data"]
         expected_storage_device_info_data = {
@@ -285,11 +285,25 @@ async def test_meross_profile_with_device(
         # assert device._mqtt_connected is device._mqtt_connection
 
         # check the device registry has the device name from the cloud (stored)
+        if mlc.HA_VERSION >= (2026, 9):
+
+            def _get_device_entry():
+                return dr.async_get(hass).async_get_device_by_identifier(
+                    (mlc.DOMAIN, device_context.device_id),
+                    device_context.config_entry_id,
+                )
+
+        else:
+
+            def _get_device_entry():
+                return dr.async_get(hass).async_get_device(
+                    identifiers={(mlc.DOMAIN, device_context.device_id)}
+                )
+
         assert (
-            device_entry := dr.async_get(hass).async_get_device_by_identifier(
-                (mlc.DOMAIN, device_context.device_id), device_context.config_entry_id
-            )
+            device_entry := _get_device_entry()
         ) and device_entry.name == tc.MOCK_PROFILE_MSS310_DEVNAME_STORED
+
         # now the profile should query the cloudapi and get an updated device_info list
         await device_context.time_mock.async_tick(
             mlc.PARAM_CLOUDPROFILE_DELAYED_SETUP_TIMEOUT
@@ -303,14 +317,16 @@ async def test_meross_profile_with_device(
         )
         # check the device name was updated from cloudapi query
         assert (
-            device_entry := dr.async_get(hass).async_get_device_by_identifier(
-                (mlc.DOMAIN, device_context.device_id), device_context.config_entry_id
-            )
+            device_entry := _get_device_entry()
         ) and device_entry.name == tc.MOCK_PROFILE_MSS310_DEVNAME
         assert cloudapi_mock.api_calls[cloudapi.API_DEVICE_DEVLIST_PATH] == 1
 
         # now check if a new fw is correctly managed in update entity
-        assert device.update_firmware is None
+        update_firmware = device.update_firmware
+        assert update_firmware
+        update_firmware_state = device_context.get_hass_state(update_firmware.entity_id)
+        assert update_firmware_state and update_firmware_state.state == "off"
+
         latest_version = tc.MOCK_CLOUDAPI_DEVICE_LATESTVERSION[0]
         latest_version[mc.KEY_TYPE] = device.descriptor.type
         latest_version[mc.KEY_SUBTYPE] = device.descriptor.subType
@@ -318,8 +334,7 @@ async def test_meross_profile_with_device(
         await device_context.time_mock.async_tick(
             mlc.PARAM_CLOUDPROFILE_QUERY_DEVICELIST_TIMEOUT + 1
         )
-        update_firmware = device.update_firmware
-        assert update_firmware
+
         update_firmware_state = device_context.get_hass_state(update_firmware.entity_id)
         assert update_firmware_state and update_firmware_state.state == "on"
 
@@ -329,17 +344,12 @@ async def test_meross_profile_with_device(
 
         # check correct transports/clients state (mock config allows publishing)
         assert device.http and device.http.is_connected
-        assert (
-            device.mqtt
-            and device.mqtt.connection.is_connected
-            and not device.mqtt.is_connected
-        )
-        assert device.mqtt and device.mqtt.connection.can_publish
-        assert len(device._clients_connected) == 1
-        assert not device.mqtt_active
+        assert device.mqtt and not device.mqtt.is_connected
+        mqttconnection = device.mqtt.connection
+        assert mqttconnection.is_connected and mqttconnection.can_request
+        assert len(device.clients_connected) == 1
 
         # simulate async PUSH message from the device mqtt connection
-        mqttconnection = device.mqtt.connection
         message = MerossMessage.build(
             mn.Appliance_Control_ToggleX,
             mc.METHOD_PUSH,
@@ -351,8 +361,7 @@ async def test_meross_profile_with_device(
         mqtt_message.payload = message.json.encode()
         mqttconnection.on_message(mqtt_message)
         assert device.mqtt and device.mqtt.is_connected
-        assert len(device._clients_connected) == 2
-        assert device.mqtt_active
+        assert len(device.clients_connected) == 2
 
         # both clients should be connected
 
@@ -361,5 +370,4 @@ async def test_meross_profile_with_device(
         assert api.profiles[tc.MOCK_PROFILE_ID] is None
         assert device.profile is None
         assert device.mqtt is None
-        assert len(device._clients_connected) == 1
-        assert not device.mqtt_active
+        assert len(device.clients_connected) == 1

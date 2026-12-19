@@ -1,12 +1,13 @@
 from homeassistant.components import sensor as haec
 
-from custom_components.meross_lan.devices import misc, ms600, mss
+from custom_components.meross_lan.devices import misc, ms600, mss, system_debug
 from custom_components.meross_lan.devices.hub import ms
 from custom_components.meross_lan.merossclient.protocol import (
     const as mc,
     namespaces as mn,
 )
 from custom_components.meross_lan.merossclient.protocol.namespaces import (
+    hub as mn_h,
     thermostat as mn_t,
 )
 from custom_components.meross_lan.sensor import (
@@ -39,7 +40,6 @@ class EntityTest(EntityComponentTest):
     }
 
     NAMESPACES_ENTITIES = {
-        mn.Appliance_Config_OverTemp: [EnumParser],
         mn.Appliance_Control_ConsumptionH: [mss.ConsumptionHSensor],
         mn.Appliance_Control_ConsumptionX: [mss.ConsumptionXSensor],
         mn.Appliance_Control_Diffuser_Sensor: [
@@ -89,32 +89,46 @@ class EntityTest(EntityComponentTest):
         mn.Appliance_Control_Sensor_Latest: [
             misc.Mts200HumiSensor
         ],  # mts200 (some models)
+        mn.Appliance_System_Debug: [
+            system_debug.UptimeSensor,
+            system_debug.SystemDebugSensor,  # network.rssi
+            system_debug.SystemDebugSensor,  # network.channel
+            system_debug.SystemDebugSensor,  # network.wifiDisconnectCount
+            system_debug.SystemDebugSensor,  # cloud.sysDisconnectCount
+            system_debug.SystemDebugSensor,  # system.memFree
+        ],
         mn.Appliance_System_Runtime: [SignalStrengthSensor],
     }
 
     HUB_SUBDEVICES_ENTITIES = {
-        None: [SensorParser],  # actual implementation of battery sensor
-        mc.TYPE_MS100: [SensorParser, SensorParser],  # temp/humi sensors
-        mc.KEY_TEMPHUMI: [
-            SensorParser,
-            SensorParser,
-            SensorParser,
-        ],  # temp/humi/light sensors
-        mc.TYPE_MTS100: [
-            SensorParser
-        ],  # additional (disabled) current temperature sensor
-        mc.TYPE_MTS100V3: [
-            SensorParser
-        ],  # additional (disabled) current temperature sensor
-        mc.TYPE_MTS150: [
-            SensorParser,  # additional (disabled) current temperature sensor
-            SensorEntity,  # (disabled) motor position
-            SensorEntity,  # (disabled) motor start count
-        ],
-        mc.KEY_SMOKEALARM: [
-            ms.gs559,
-            EnumParser,
-        ],  # status, interConn sensors
+        None: {
+            mn_h.Appliance_Hub_Battery: [SensorParser]
+        },  # actual implementation of battery sensor
+        mc.TYPE_MS100: {None: [SensorParser, SensorParser]},  # temp/humi sensors
+        mc.KEY_TEMPHUMI: {
+            mn.Appliance_Control_Sensor_LatestX: [
+                SensorParser,  # temp
+                SensorParser,  # humi
+                SensorParser,  # light
+            ]
+        },
+        mc.TYPE_MTS100: {
+            None: [SensorParser]  # additional (disabled) current temperature sensor
+        },
+        mc.TYPE_MTS150: {
+            None: [
+                SensorParser,  # additional (disabled) current temperature sensor
+                SensorParser,  # motor position
+                SensorParser,  # motor start count
+                SensorParser,  # motor total path
+            ]
+        },
+        mc.KEY_SMOKEALARM: {
+            None: [
+                ms.gs559,  # status
+                EnumParser,  # interConn
+            ]
+        },
     }
 
     async def async_test_enabled_callback(self, entity: EnumParser | SensorParser):

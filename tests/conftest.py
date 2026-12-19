@@ -18,14 +18,10 @@
 from unittest.mock import patch
 
 import pytest
-from pytest_homeassistant.test_util.aiohttp import (
-    AiohttpClientMocker,
-    mock_aiohttp_client,
-)
 
 from . import helpers
 
-pytest_plugins = "pytest_homeassistant"
+pytest_plugins = helpers.PYTEST_HOMEASSISTANT_PLUGIN
 
 
 # Test initialization must ensure custom_components are enabled
@@ -45,6 +41,11 @@ def auto_enable(request: pytest.FixtureRequest, disable_debug):
         has_recorder = "recorder_mock" in request.fixturenames
         if has_recorder:
             request.getfixturevalue("recorder_mock")
+
+        if helpers.mlc.HA_VERSION < (2026, 11):
+            # required for pytest_homeassistant_custom_component
+            hass = request.getfixturevalue("hass")
+            hass.data.pop("custom_components")
     yield
 
 
@@ -139,7 +140,7 @@ def aioclient_mock(hass):
     (also) add patching for the dedicated aiohttp.ClientSession in our http client
     because the default HA api is not able to provide the needed features."""
 
-    with mock_aiohttp_client() as aioclient_mocker:
+    with helpers.mock_aiohttp_client() as aioclient_mocker:
 
         from custom_components.meross_lan.merossclient.client.http import (
             HttpClient,
@@ -158,7 +159,7 @@ def aioclient_mock(hass):
 
 
 @pytest.fixture()
-def cloudapi_mock(aioclient_mock: AiohttpClientMocker):
+def cloudapi_mock(aioclient_mock: helpers.AiohttpClientMocker):
     with helpers.CloudApiMocker(aioclient_mock) as _cloudapi_mock:
         yield _cloudapi_mock
 
@@ -179,3 +180,41 @@ def merossmqtt_mock(hass):
 def time_mock(hass):
     with helpers.TimeMocker(hass) as _time_mock:
         yield _time_mock
+
+
+@pytest.fixture(autouse=True)
+def fail_on_entity_platform_errors():
+    """
+    Fails any test where Home Assistant could not add one of our entities.
+    HA catches exceptions raised while adding an entity (e.g. in the 'name'
+    property) and only logs 'Error adding entity ...': the entity just never
+    shows up, so without this check such a regression goes unnoticed
+    (see #760: broken naming on HA 2026.12 while all tests still passed).
+    """
+    import logging
+
+    class _Collector(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.ERROR)
+            self.records: list[logging.LogRecord] = []
+
+        def emit(self, record: logging.LogRecord):
+            # HA logs this through the logger of the entity component
+            # (e.g. homeassistant.components.switch) so we listen on root
+            if (
+                isinstance(record.msg, str)
+                and record.msg.startswith("Error adding entit")
+                and "meross_lan" in record.getMessage()
+            ):
+                self.records.append(record)
+
+    collector = _Collector()
+    logger = logging.getLogger()
+    logger.addHandler(collector)
+    try:
+        yield
+    finally:
+        logger.removeHandler(collector)
+    assert not collector.records, "HA failed to add meross_lan entities:\n" + "\n".join(
+        record.getMessage() for record in collector.records
+    )

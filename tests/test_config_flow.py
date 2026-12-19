@@ -10,7 +10,6 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigFl
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import discovery_flow
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
-from pytest_homeassistant.common import async_fire_mqtt_message
 
 from custom_components.meross_lan import const as mlc
 from custom_components.meross_lan.config_flow import ConfigFlow
@@ -68,7 +67,7 @@ async def test_device_config_flow(hass: "HomeAssistant", aioclient_mock, hamqtt_
 
         data: mlc.DeviceConfigType = result["data"]  # type: ignore
         descriptor = emulator.descriptor
-        assert data[mlc.CONF_DEVICE_ID] == descriptor.uuid
+        assert data[mlc.CONF_DEVICE_ID] == descriptor.id
         assert data.get(mlc.CONF_HOST) == host
         assert data[mlc.CONF_KEY] == emulator.key
         # since the emulator updates it's own state (namely the timestamp)
@@ -233,7 +232,7 @@ async def test_mqtt_discovery_config_flow(hass: "HomeAssistant", hamqtt_mock):
         from_=mc.TOPIC_REQUEST.format(device_id),
     )
 
-    async_fire_mqtt_message(hass, topic, payload.json)
+    helpers.async_fire_mqtt_message(hass, topic, payload.json)
     await hass.async_block_till_done()
 
     flow = hass.config_entries.flow
@@ -389,7 +388,7 @@ async def test_dhcp_renewal_config_flow(request, hass: "HomeAssistant", aioclien
 
         # better be sure our context is consistent with expectations!
         assert device.host == device_context.emulator.descriptor.macAddress_fmt
-        assert device.id == device.descriptor.uuid
+        assert device.id == device.descriptor.id
         device_macaddress = device.descriptor.macAddress
         # since we check the DHCP renewal comes form a legit device we need to setup
         # a mock responding at the solicited ip with the same device info (descriptor)
@@ -403,7 +402,7 @@ async def test_dhcp_renewal_config_flow(request, hass: "HomeAssistant", aioclien
             emulator_dhcp.descriptor.macAddress == device_macaddress
         ), "wrong emulator clone"
         assert (
-            emulator_dhcp.descriptor.uuid == device.descriptor.uuid
+            emulator_dhcp.descriptor.id == device.descriptor.id
         ), "wrong emulator clone"
         # now we mock the device emulator at new address
         DHCP_GOOD_HOST = "88.88.88.88"
@@ -421,7 +420,7 @@ async def test_dhcp_renewal_config_flow(request, hass: "HomeAssistant", aioclien
             assert result["type"] == FlowResultType.ABORT  # type: ignore
             assert result["reason"] == "already_configured"  # type: ignore
             # also check the device host got updated with new address
-            await hass.async_block_till_done()
+            device = await device_context.async_assert_reloaded(device)
             assert device.host == DHCP_GOOD_HOST, "device host was not updated"
 
         # here we build a different (device uuid) device instance
@@ -433,7 +432,7 @@ async def test_dhcp_renewal_config_flow(request, hass: "HomeAssistant", aioclien
             emulator_dhcp.descriptor.macAddress != device_macaddress
         ), "wrong emulator clone"
         assert (
-            emulator_dhcp.descriptor.uuid != device.descriptor.uuid
+            emulator_dhcp.descriptor.id != device.descriptor.id
         ), "wrong emulator clone"
         # now we mock the device emulator at new address
         DHCP_BOGUS_HOST = "99.99.99.99"
@@ -451,7 +450,7 @@ async def test_dhcp_renewal_config_flow(request, hass: "HomeAssistant", aioclien
             assert result["type"] == FlowResultType.ABORT  # type: ignore
             assert result["reason"] == "already_configured"  # type: ignore
             # also check the device host got updated with MOCK_DEVICE_IP
-            await hass.async_block_till_done()
+            await device_context.async_assert_not_reloaded(device)
             assert device.host == DHCP_GOOD_HOST, "device host was wrongly updated"
             device_context.assert_logs(
                 1,
@@ -512,9 +511,9 @@ async def test_dhcp_renewal_retry_config_flow(
             data=DhcpServiceInfo(DHCP_DEAD_HOST, "", fmt_macaddress(device_macaddress)),
         )
         assert result["type"] == FlowResultType.ABORT  # type: ignore
-        await hass.async_block_till_done()
-        assert attempts == len(ConfigFlow.DHCP_VERIFY_RETRY_DELAYS) + 1
+        await device_context.async_assert_not_reloaded(device)
         assert device.host == original_host, "device host was wrongly updated"
+        assert attempts == len(ConfigFlow.DHCP_VERIFY_RETRY_DELAYS)
 
         # answering on the third attempt: the entry follows the device
         DHCP_GOOD_HOST = "88.88.88.88"
@@ -532,9 +531,9 @@ async def test_dhcp_renewal_retry_config_flow(
             )
             assert result["type"] == FlowResultType.ABORT  # type: ignore
             assert result["reason"] == "already_configured"  # type: ignore
-            await hass.async_block_till_done()
-            assert attempts == 3
+            device = await device_context.async_assert_reloaded(device)
             assert device.host == DHCP_GOOD_HOST, "device host was not updated"
+            assert attempts == 3
 
 
 async def test_device_options_flow(request, hass: "HomeAssistant"):
@@ -547,11 +546,11 @@ async def test_device_options_flow(request, hass: "HomeAssistant"):
     """
     async with helpers.DeviceContext(
         request, hass, mc.TYPE_MTS200, auto_poll=True
-    ) as context:
-        device = context.device
+    ) as device_context:
+        device = device_context.device
 
         options_flow = hass.config_entries.options
-        result = await options_flow.async_init(context.config_entry_id)
+        result = await options_flow.async_init(device_context.config_entry_id)
         result = await helpers.async_assert_flow_menu_to_step(
             options_flow, result, "menu", "device"
         )
@@ -559,7 +558,8 @@ async def test_device_options_flow(request, hass: "HomeAssistant"):
             mlc.CONF_HOST: device.host,
             mlc.CONF_KEY: "wrongkey",
             mlc.CONF_PROTOCOL: Transport.HTTP.value,
-            mlc.CONF_POLLING_PERIOD: mlc.CONF_POLLING_PERIOD_DEFAULT,
+            mlc.CONF_POLLING_PERIOD: device.polling_period
+            + 1,  # force a change to trigger the entry update
         }
         result = await options_flow.async_configure(
             result["flow_id"], user_input=user_input
@@ -572,16 +572,17 @@ async def test_device_options_flow(request, hass: "HomeAssistant"):
             result["flow_id"], user_input=user_input
         )
         assert result.get("type") == FlowResultType.CREATE_ENTRY
+        await device_context.async_assert_reloaded(device)
 
 
 async def test_device_unbind_options_flow(request, hass: "HomeAssistant"):
 
     async with helpers.DeviceContext(
         request, hass, mc.TYPE_MTS200, auto_poll=True
-    ) as context:
+    ) as device_context:
 
         options_flow = hass.config_entries.options
-        result = await options_flow.async_init(context.config_entry_id)
+        result = await options_flow.async_init(device_context.config_entry_id)
         result = await helpers.async_assert_flow_menu_to_step(
             options_flow, result, "menu", "unbind"
         )

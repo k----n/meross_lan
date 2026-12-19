@@ -306,7 +306,7 @@ class SimpleIndexValue(IndexValue):
             def __init__(self, index_type: "SimpleIndexValue.Type"):
                 self.index_type = index_type
 
-            def __missing__(self, value: Any) -> "SimpleIndexValue":
+            def __missing__(self, value: "Any") -> "SimpleIndexValue":
                 return self.index_type.value_class(self.index_type, value)
 
         __slots__ = ("get", "index", "_cache")
@@ -469,10 +469,12 @@ class _PayloadType:
 
         build: Final[BuildType]
         indexed: Final[bool]
+        type: Final[type]
 
     __slots__ = (
         "build",
         "indexed",
+        "type",
         "__dict__",
     )
 
@@ -480,16 +482,15 @@ class _PayloadType:
         self,
         build: "BuildType",
         indexed: bool,
+        type: type,
         /,
     ):
         self.build = build
         self.indexed = indexed
+        self.type = type
 
     def build_get(self, ns: "Namespace", /, *idxs: IndexValue) -> "MerossRequestType":
         return ns, mc.METHOD_GET, self.build(ns, *idxs)
-
-    def __bool__(self):
-        return self.build is not PayloadType._build_unsupported
 
 
 class PayloadType(_PayloadType, enum.Enum):
@@ -499,37 +500,42 @@ class PayloadType(_PayloadType, enum.Enum):
     def _build_unsupported(ns: "Namespace", /, *idxs) -> "MerossPayloadType":
         raise NotImplementedError("Unsupported payload type")
 
-    UNSUPPORTED = (_build_unsupported, False)
+    UNSUPPORTED = (_build_unsupported, False, type(None))
     """Method is not supported."""
-    UNKNOWN = lambda *args: EMPTY_DICT, False
+    UNKNOWN = lambda *args: EMPTY_DICT, False, object
     """Method is supported but payload type is unknown."""
-    EMPTY = lambda *args: EMPTY_DICT, False
+    EMPTY = lambda *args: EMPTY_DICT, False, dict
     """Payload for assigned method is an empty dict."""
-    DICT = lambda ns, *idxs: {ns.key: EMPTY_DICT}, False
+    DICT = lambda ns, *idxs: {ns.key: EMPTY_DICT}, False, dict
     """Command GET with {ns_key: {}} returns the state requested."""
     DICT_IDX = (
         lambda ns, *idxs: {ns.key: (idxs[0] if idxs else EMPTY_DICT)},
         True,
+        dict,
     )
     """Command GET with {ns_key: {}} returns all the (channels) state (index must be defined)."""
     DICT_IDX_65535 = (
         lambda ns, *idxs: {ns.key: idxs[0] if idxs else {mc.KEY_CHANNEL: 65535}},
         True,
+        dict,
     )
     """Command GET with channel 65535 in dict returns all the channels (only refoss devices ?). Else DICT_C_STRICT."""
     DICT_IDX_STRICT = (
         lambda ns, *idxs: {ns.key: idxs[0] if idxs else {mc.KEY_CHANNEL: 0}},
         True,
+        dict,
     )
     """Command GET with index in dict returns the channel state requested."""
     LIST_IDX = (
         lambda ns, *idxs: {ns.key: [*idxs]},
         True,
+        list,
     )
     """Command GET with an empty list returns all the (channels) state (index must be defined)."""
     LIST_IDX_STRICT = (
         lambda ns, *idxs: {ns.key: ([*idxs] if idxs else [{mc.KEY_CHANNEL: 0}])},
         True,
+        list,
     )
     """Command GET with indexed dicts in a list returns the states requested."""
     LIST_IDX_DATA_STRICT = (
@@ -542,12 +548,13 @@ class PayloadType(_PayloadType, enum.Enum):
             )
         },
         True,
+        list,
     )
     """Command GET for *.LatestX (and maybe *.HistoryX) ns."""
     # Payload types for PUSH verb
-    PUSH = lambda *args: EMPTY_DICT, False
+    PUSH = lambda *args: EMPTY_DICT, False, dict
     """Namespace supports async PUSH of the state."""
-    PUSH_QUERY = lambda *args: EMPTY_DICT, False
+    PUSH_QUERY = lambda *args: EMPTY_DICT, False, dict
     """Namespace supports PUSH by client triggering (i.e. client query with method PUSH and EMPTY payload)."""
 
 
@@ -880,30 +887,30 @@ ns = Namespace  # shortcut for declarations
 # When using ARGS_ symbols we're explicitly stating that the namespace
 # doesn't support the missing verbs.
 
-G_E: ns.Args = {"payload_get": PayloadType.EMPTY}
-G_D: ns.Args = {"payload_get": PayloadType.DICT}
-G_DI: ns.Args = {"payload_get": PayloadType.DICT_IDX}
-G_DIS: ns.Args = {"payload_get": PayloadType.DICT_IDX_STRICT}
-G_DI65535: ns.Args = {"payload_get": PayloadType.DICT_IDX_65535}
-G_LI: ns.Args = {"payload_get": PayloadType.LIST_IDX}
-G_LIS: ns.Args = {"payload_get": PayloadType.LIST_IDX_STRICT}
-G_LIDS: ns.Args = {"payload_get": PayloadType.LIST_IDX_DATA_STRICT}
+G_E: "ns.Args" = {"payload_get": PayloadType.EMPTY}
+G_D: "ns.Args" = {"payload_get": PayloadType.DICT}
+G_DI: "ns.Args" = {"payload_get": PayloadType.DICT_IDX}
+G_DIS: "ns.Args" = {"payload_get": PayloadType.DICT_IDX_STRICT}
+G_DI65535: "ns.Args" = {"payload_get": PayloadType.DICT_IDX_65535}
+G_LI: "ns.Args" = {"payload_get": PayloadType.LIST_IDX}
+G_LIS: "ns.Args" = {"payload_get": PayloadType.LIST_IDX_STRICT}
+G_LIDS: "ns.Args" = {"payload_get": PayloadType.LIST_IDX_DATA_STRICT}
 
-S_E: ns.Args = {"payload_set": PayloadType.EMPTY}
-S_D: ns.Args = {"payload_set": PayloadType.DICT}
-S_DI: ns.Args = {"payload_set": PayloadType.DICT_IDX}
-S_LI: ns.Args = {"payload_set": PayloadType.LIST_IDX}
+S_E: "ns.Args" = {"payload_set": PayloadType.EMPTY}
+S_D: "ns.Args" = {"payload_set": PayloadType.DICT}
+S_DI: "ns.Args" = {"payload_set": PayloadType.DICT_IDX}
+S_LI: "ns.Args" = {"payload_set": PayloadType.LIST_IDX}
 
-D_DI: ns.Args = {"payload_del": PayloadType.DICT_IDX}
-D_LI: ns.Args = {"payload_del": PayloadType.LIST_IDX}
+D_DI: "ns.Args" = {"payload_del": PayloadType.DICT_IDX}
+D_LI: "ns.Args" = {"payload_del": PayloadType.LIST_IDX}
 
-PSH: ns.Args = {"payload_psh": PayloadType.PUSH}
-PSQ: ns.Args = {"payload_psh": PayloadType.PUSH_QUERY}
+PSH: "ns.Args" = {"payload_psh": PayloadType.PUSH}
+PSQ: "ns.Args" = {"payload_psh": PayloadType.PUSH_QUERY}
 
-IDX_C: ns.Args = {"index_type": IndexType.channel}  # Channel index
-IDX_ID_: ns.Args = {"index_type": IndexType.Id}  # Item (effect) Id
-IDX_ID: ns.Args = {"index_type": IndexType.id}  # Hub subdevice id
-IDX_SUB: ns.Args = {"index_type": IndexType.subId}  # Hub subdevice id
+IDX_C: "ns.Args" = {"index_type": IndexType.channel}  # Channel index
+IDX_ID_: "ns.Args" = {"index_type": IndexType.Id}  # Item (effect) Id
+IDX_ID: "ns.Args" = {"index_type": IndexType.id}  # Hub subdevice id
+IDX_SUB: "ns.Args" = {"index_type": IndexType.subId}  # Hub subdevice id
 
 # 'composed' payload verbs configurations
 GS_LI = G_LI | S_LI  # GET and SET by LIST IDX
@@ -930,19 +937,19 @@ GS_LIS_SUB = GS_LIS | IDX_SUB
 GSP_LIS_SUB = GSP_LIS | IDX_SUB
 GSPQ_LIS_SUB = GSPQ_LIS | IDX_SUB
 
-DIG: ns.Args = {"key_digest": True}  # type: ignore[sentinel]
+DIG: "ns.Args" = {"key_digest": True}  # type: ignore[sentinel]
 
-C_UNK: ns.Args = {"content": Content.UNKNOWN}
-C_CON: ns.Args = {"content": Content.CONSTANT}
-C_INF: ns.Args = {"content": Content.INFO}
-C_CFG: ns.Args = {"content": Content.CONFIG}
-C_CTL: ns.Args = {"content": Content.CONTROL}
-C_STA: ns.Args = {"content": Content.STATE}
-C_SNS_F: ns.Args = {"content": Content.SENSOR_FAST}
-C_SNS_S: ns.Args = {"content": Content.SENSOR_SLOW}
-C_HST: ns.Args = {"content": Content.HISTORY}
+C_UNK: "ns.Args" = {"content": Content.UNKNOWN}
+C_CON: "ns.Args" = {"content": Content.CONSTANT}
+C_INF: "ns.Args" = {"content": Content.INFO}
+C_CFG: "ns.Args" = {"content": Content.CONFIG}
+C_CTL: "ns.Args" = {"content": Content.CONTROL}
+C_STA: "ns.Args" = {"content": Content.STATE}
+C_SNS_F: "ns.Args" = {"content": Content.SENSOR_FAST}
+C_SNS_S: "ns.Args" = {"content": Content.SENSOR_SLOW}
+C_HST: "ns.Args" = {"content": Content.HISTORY}
 
-EXP: ns.Args = {"grammar": Grammar.EXPERIMENTAL}
+EXP: "ns.Args" = {"grammar": Grammar.EXPERIMENTAL}
 
 
 # We predefine grammar for some widely used and well known namespaces either to skip 'euristics'
@@ -951,6 +958,9 @@ EXP: ns.Args = {"grammar": Grammar.EXPERIMENTAL}
 # good so we must fix those beforehand.
 Appliance_Config_Alarm = ns(
     "Appliance.Config.Alarm", mc.KEY_CONFIG, 44, GS_LI_SUB, PSQ, C_CFG
+)
+Appliance_Config_Calibration = ns(
+    "Appliance.Config.Calibration", mc.KEY_CALIBRATION, 70, G_E, S_DI, IDX_C, C_CFG
 )
 Appliance_Config_DeviceCfg = ns(
     "Appliance.Config.DeviceCfg", mc.KEY_CONFIG, 100, GSP_LIS_SUB, C_CFG
@@ -1033,15 +1043,15 @@ Appliance_Control_ElectricityX = ns(
     100,
     G_DI65535,
     PSH,
-    IDX_C | EXP,
+    IDX_C,
     C_SNS_F,
 )
 Appliance_Control_Fan = ns("Appliance.Control.Fan", mc.KEY_FAN, 20, GS_LIS_C, DIG)
 Appliance_Control_Fan_BtnConfig = ns(
-    "Appliance.Control.Fan.BtnConfig", mc.KEY_CONFIG, -1, GS_LIS_C, PSQ, C_CFG
+    "Appliance.Control.Fan.BtnConfig", mc.KEY_CONFIG, -1, GSPQ_LIS_C, C_CFG
 )
 Appliance_Control_Fan_Config = ns(
-    "Appliance.Control.Fan.Config", mc.KEY_CONFIG, -1, GS_LIS_C, PSQ, C_CFG
+    "Appliance.Control.Fan.Config", mc.KEY_CONFIG, 43, GS_LIS_C, PSQ, C_CFG
 )
 Appliance_Control_FilterMaintenance = ns(
     "Appliance.Control.FilterMaintenance",
@@ -1070,7 +1080,10 @@ Appliance_Control_McuUpgrade = ns("Appliance.Control.McuUpgrade", mc.KEY_, -1)
 Appliance_Control_Multiple = ns("Appliance.Control.Multiple", mc.KEY_MULTIPLE, -1, S_D)
 Appliance_Control_OverTemp = ns("Appliance.Control.OverTemp", mc.KEY_OVERTEMP, -1, PSH)
 Appliance_Control_PhysicalLock = ns(
-    "Appliance.Control.PhysicalLock", mc.KEY_LOCK, 35, GS_LIS_C, PSQ, C_CFG
+    "Appliance.Control.PhysicalLock", mc.KEY_LOCK, 35, GSPQ_LIS_C, C_CFG
+)
+Appliance_Control_PowerRetention = ns(
+    "Appliance.Control.PowerRetention", mc.KEY_POWERRETENTION, 35, GSPQ_LIS_C, C_CFG
 )
 Appliance_Control_Presence_Config = ns(
     "Appliance.Control.Presence.Config", mc.KEY_CONFIG, 260, GS_LIS_C, C_CFG
@@ -1179,10 +1192,10 @@ Appliance_GarageDoor_Config = ns(
     "Appliance.GarageDoor.Config", mc.KEY_CONFIG, 110, G_E, S_D, C_CFG
 )
 Appliance_GarageDoor_MultipleConfig = ns(
-    "Appliance.GarageDoor.MultipleConfig", mc.KEY_CONFIG, 140, GS_LIS_C, C_CFG
+    "Appliance.GarageDoor.MultipleConfig", mc.KEY_CONFIG, 140, G_LIS, S_DI, IDX_C, C_CFG
 )
 Appliance_GarageDoor_State = ns(
-    "Appliance.GarageDoor.State", mc.KEY_STATE, -1, G_DIS, S_DI, IDX_C, DIG, EXP, C_CTL
+    "Appliance.GarageDoor.State", mc.KEY_STATE, -1, G_DIS, S_DI, IDX_C, DIG, C_CTL
 )
 
 Appliance_Mcu_Firmware = ns("Appliance.Mcu.Firmware", mc.KEY_FIRMWARE, 80, G_E, C_CON)

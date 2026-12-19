@@ -141,6 +141,7 @@ class Hub(mld.Device):
                         self.WARNING,
                         "Unable to detect subdevice model for %s. Likely offline.",
                         _payload=descriptor.digest,
+                        timeout=14400,
                     )
                     continue
                 descriptor.type = device_entry.model or mc.TYPE_UNKNOWN
@@ -183,25 +184,32 @@ class Hub(mld.Device):
     ):
         super().update_device_info(device_info, profile)
         try:
-            for subdevice_info in device_info.get("__subDeviceInfo", []):
+            subdevices_info = device_info.get("__subDeviceInfo", [])
+            for subdevice_info in (
+                subdevices_info.values()
+                if isinstance(subdevices_info, dict)
+                else subdevices_info
+            ):
+                # Play it safe. We might miss the subdevice if the hub cannot properly initialize it
+                # while the cloud info reports data for that
+                subdevice = self.subdevices.get(subdevice_info.get(mc.KEY_SUBDEVICEID))
+                if not subdevice:
+                    self.log(
+                        self.DEBUG,
+                        "Missing subdevice or malformed subDeviceInfo (%s)",
+                        subdevice_info,
+                    )
+                    continue
                 try:
-                    self.subdevices[
-                        subdevice_info[mc.KEY_SUBDEVICEID]
-                    ].update_subdevice_info(subdevice_info, profile)
+                    subdevice.update_subdevice_info(subdevice_info, profile)
                 except Exception as e:
-                    subdevice_id = subdevice_info.get(mc.KEY_SUBDEVICEID)
-                    subdevice = self.subdevices.get(subdevice_id)
-                    if subdevice:
-                        subdevice.log_exception(
-                            subdevice.DEBUG, e, "updating subdevice cloud info"
-                        )
-                    else:
-                        self.log_exception(
-                            self.DEBUG,
-                            e,
-                            "updating subdevice cloud info for subdevice (id:%s)",
-                            subdevice_id,
-                        )
+                    subdevice.log_exception(
+                        subdevice.WARNING,
+                        e,
+                        "updating subdevice cloud info",
+                        timeout=604800,
+                    )
+
         except Exception as e:
             self.log_exception(
                 self.WARNING,
@@ -238,8 +246,7 @@ class Hub(mld.Device):
                     except StopIteration:
                         self.log(
                             self.WARNING,
-                            "Unable to detect model for new subdevice (id:%s digest:%s). Likely offline.",
-                            subid,
+                            "Unable to detect subdevice model for %s. Likely offline.",
                             _payload=p_subdevice_digest,
                             timeout=14400,
                         )
@@ -284,7 +291,7 @@ class Hub(mld.Device):
                     eager_start=True,
                 )
 
-    def _handle_Appliance_System_All(self, message: MerossMessage, /):
+    def _handle_Appliance_System_All(self, message: "MerossMessage", /):
         super()._handle_Appliance_System_All(message)
         self.parse_digest(self.descriptor.digest[mc.KEY_HUB])
 
@@ -349,11 +356,14 @@ class Hub(mld.Device):
 class SubDevice(mld.BaseDevice, device.SubDevice, device.NamespaceParser):
     """
     Class for a physical subdevice registered with a Hub device.
-    This class acts as the 'main entity' behavior (thermostat for mts valves or a in
-    general a sensor for the msXXX line of subdevices like ms100 or so).
+    This class acts as the 'main entity' behavior (thermostat for mts valves or
+    a sensor for the msXXX line of subdevices like ms100 or so).
     """
 
     if TYPE_CHECKING:
+        _INIT_entity_key: Final[None]
+        """SubDevices 'id' are better preserved 'as they are' i.e. representing subid for the device even if the
+        class is itself a (Mixin) ValueParser entity where we'd like to apply our 'rule-based' id/entity_key."""
         NS_HUB: ClassVar[Iterable[Namespace]]
         """Namespaces to be registered for this subdevice. Every (sub)class can declare
         its own needs and SubDevice.__init__ will automatically add (self) parser registration
@@ -370,17 +380,11 @@ class SubDevice(mld.BaseDevice, device.SubDevice, device.NamespaceParser):
         mn_h.Appliance_Hub_SubDevice_Version,
     )
 
+    _INIT_entity_key = None
+
     _SLOTS = ("key_digest",)
 
     def __init_subclass__(cls):
-        # We don't want to explicitly declare __slots__ in any descendant, rather use _SLOTS for that, so
-        # that the following '_calc_slots' will consistently fix everything. This lame trick is needed
-        # because we're mixing the SubDevice hierarchy with NamespaceParser(s) implementations from
-        # various specializations and we cannot mismatch slots between these hierarchies.
-        assert "__slots__" not in cls.__dict__
-        # Compute the whole mro slots here before super().__init_subclass__() since it will also 'patch'
-        # the __slots__ but it'd need a consistent preset to not add/remove unwanted/needed slots
-        cls.__slots__ = cls._calc_slots()
         super().__init_subclass__()
         # By default, the digest key (key_digest) has the same payload as the default
         # parser (i.e. __call__) so we can just point the digest parsing to the default one.
@@ -389,33 +393,17 @@ class SubDevice(mld.BaseDevice, device.SubDevice, device.NamespaceParser):
 
     def __init__(self, descriptor: "SubDeviceDescriptor", hub: Hub, /, **kwargs):
         subid = descriptor.id
-        self.device_registry = hub.device_registry
-        if mlc.HA_VERSION >= (2026, 9):
-            self.device_entry = hub.device_registry.async_get_or_create(
-                config_entry_id=hub.config_entry.entry_id,
-                manufacturer=mc.MANUFACTURER,
-                name=descriptor.productname,
-                model=descriptor.type,
-                via_device_id=hub.device_entry.id,
-                identifiers={(mlc.DOMAIN, subid)},
-            )
-        else:
-            self.device_entry = hub.device_registry.async_get_or_create(
-                config_entry_id=hub.config_entry.entry_id,
-                manufacturer=mc.MANUFACTURER,
-                name=descriptor.productname,
-                model=descriptor.type,
-                via_device=next(iter(hub.device_entry.identifiers)),
-                identifiers={(mlc.DOMAIN, subid)},
-            )
-        if mlc.HA_VERSION >= (2026, 11):
-            self.device_info = dr.DeviceInfo(identifiers=self.device_entry.identifiers)
-        else:
-            self.device_info: "dr.DeviceInfo" = {"identifiers": self.device_entry.identifiers}  # type: ignore
         self.key_digest = descriptor.key_digest
         kwargs["index"] = mn.IndexType.id.get(subid)
-        kwargs["descriptor"] = descriptor
-        super().__init__(subid, hub, **kwargs)
+        super().__init__(
+            subid,
+            hub,
+            device_entry=hub.get_or_create_child_device_entry(
+                self.build_device_info_from_descriptor(descriptor)
+            ),
+            descriptor=descriptor,
+            **kwargs,
+        )
         _ns_hub = [self.ns] if self.ns else []
         for _cls in self.__class__.__mro__:
             try:
@@ -458,18 +446,19 @@ class SubDevice(mld.BaseDevice, device.SubDevice, device.NamespaceParser):
         self, subdevice_info: "SubDeviceInfoType", profile: "MQTTProfile", /
     ):
         descriptor = self.descriptor
-        descriptor.type = subdevice_info.get("subDeviceType", descriptor.type)
-        descriptor.subType = subdevice_info.get("subDeviceSubType", descriptor.subType)
-
-        self.update_device_registry_name(
-            subdevice_info.get(mc.KEY_SUBDEVICENAME) or descriptor.productname,
+        descriptor.update_type(
+            subdevice_info.get("subDeviceType", descriptor.type),
+            subdevice_info.get("subDeviceSubType", descriptor.subType),
         )
 
-        if latest_version := profile.get_latest_version(descriptor):
-            if self.update_firmware:
-                self.update_firmware.update_latest_version(latest_version)
-            else:
-                UpdateEntity(self, self.parent, latest_version)
+        self.update_device_registry(
+            name=subdevice_info.get(mc.KEY_SUBDEVICENAME) or descriptor.productname,
+        )
+        if not self.update_firmware:
+            self.update_firmware = UpdateEntity(self, self.parent)
+        self.update_firmware.update_latest_version(
+            profile.get_latest_version(descriptor)
+        )
 
     def parse_digest(self, payload: "mt.hub.Digest_SubDevice", /):
         """
@@ -579,9 +568,6 @@ class SubDevice(mld.BaseDevice, device.SubDevice, device.NamespaceParser):
             self,
             SwitchParser(
                 self,
-                entity_key=(
-                    f"{mn_h.Appliance_Hub_SubDevice_Beep.slug}__{SwitchParser._INIT_key_value}"
-                ),
                 ns=mn_h.Appliance_Hub_SubDevice_Beep,
                 name="Beep alarm",
                 ns_value=payload[mc.KEY_ONOFF],
@@ -595,13 +581,8 @@ class SubDevice(mld.BaseDevice, device.SubDevice, device.NamespaceParser):
         self.update_device_registry(
             hw_version=descriptor.hw_version, sw_version=descriptor.fw_version
         )
-        if (profile := self.parent.profile) and (
-            latest_version := profile.get_latest_version(descriptor)
-        ):
-            if self.update_firmware:
-                self.update_firmware.update_latest_version(latest_version)
-            else:
-                UpdateEntity(self, self.parent, latest_version)
+        if self.update_firmware:
+            self.update_firmware.flush_state()
 
     def _hub_parse(self, key: str, payload: dict, /):
         """Heuristic subdevice parsing system. This will be eventually removed

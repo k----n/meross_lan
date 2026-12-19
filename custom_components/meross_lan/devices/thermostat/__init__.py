@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, override
 from ... import const as mlc
 from ...binary_sensor import BinarySensorParser
 from ...climate import MtsClimate
-from ...merossclient.device.handler import NamespaceHandler
+from ...merossclient.device.handler import MappingParser
 from ...merossclient.protocol import const as mc, namespaces as mn
 from ...merossclient.protocol.namespaces import thermostat as mn_t
 from ...number import NumberParser
@@ -31,37 +31,66 @@ class ScreenBrightnessNumber(NumberParser):
     _attr_native_step = 12.5
 
 
-class ScreenBrightnessNamespaceHandler(NamespaceHandler):
-    """
-    This ns only appears with thermostats so far.. so we put it here but it could
-    nevertheless live in its own module (or in 'misc' maybe)
-    """
+class PrecreatingMappingParser(MappingParser):
+    """MappingParser pre-creating the parsers (entities) for the keys listed in
+    PRECREATED_KEYS (i.e. keys always carried in the payload) so that they're
+    available at device setup. The other keys in parser_defs are lazily
+    created when found in the payload."""
 
-    ENTITY_DEFS = {
-        key: ScreenBrightnessNumber.DEF(
-            entity_key=f"screenbrightness_{key}",
-            key_value=ScreenBrightnessNumber.KeyValue(key),
-            name=f"Screen brightness ({key})",
-        )
-        for key in (mc.KEY_OPERATION, mc.KEY_STANDBY)
-    }
+    if TYPE_CHECKING:
+        PRECREATED_KEYS: ClassVar[tuple[str, ...]]
+
+    PRECREATED_KEYS = ()
 
     def __init__(
         self,
-        ns: "mn.Namespace",
-        device: "Device",
+        id: int,
+        parent: "Device",
         /,
-        **kwargs: "Unpack[NamespaceHandler.Args]",
+        **kwargs: "Unpack[MappingParser.Args]",
     ):
-        NamespaceHandler.__init__(self, ns, device, **kwargs)
-        index = mn.IndexType.channel.get(0)
-        device_info = device.get_device_entry_info(0)
-        self.register_parsers(
-            *(
-                entity_def(0, device, ns=ns, index=index, device_info=device_info)
-                for entity_def in self.ENTITY_DEFS.values()
+        ns = kwargs["ns"]
+        index = kwargs["index"]
+        kwargs["parsers"] = {
+            key: self._INIT_parser_defs[key](  # type: ignore[operator]
+                id,
+                parent,
+                ns=ns,
+                index=index,
+                key_value=MappingParser.KeyValue(key),
             )
-        )
+            for key in self.PRECREATED_KEYS
+        }
+        MappingParser.__init__(self, id, parent, **kwargs)
+
+
+class ScreenBrightness(PrecreatingMappingParser):
+    """Appliance.Control.Screen.Brightness (thermostats so far):
+    {"brightness": [{"channel": 0, "operation": 100, "standby": 12, "standbyView": 2}]}
+    - standbyView (mts215b): streamlined (simplified) display view while in standby (1: on, 2: off)
+    """
+
+    HANDLER_CHANNELS = (0,)
+
+    _INIT_parser_defs = {
+        mc.KEY_OPERATION: ScreenBrightnessNumber.DEF(
+            # entity_key kept for unique_id compatibility
+            entity_key=f"screenbrightness_{mc.KEY_OPERATION}",
+            name=f"Screen brightness ({mc.KEY_OPERATION})",
+        ),
+        mc.KEY_STANDBY: ScreenBrightnessNumber.DEF(
+            # entity_key kept for unique_id compatibility
+            entity_key=f"screenbrightness_{mc.KEY_STANDBY}",
+            name=f"Screen brightness ({mc.KEY_STANDBY})",
+        ),
+        mc.KEY_STANDBYVIEW: SwitchParser.DEF(
+            value_on=1,
+            value_off=2,
+            icon="mdi:monitor-dashboard",
+        ),
+    }
+    # always carried in the payload: pre-created at device setup
+    PRECREATED_KEYS = (mc.KEY_OPERATION, mc.KEY_STANDBY)
 
 
 class MtsCommonTemperatureNumber(NumberParser):
@@ -74,7 +103,7 @@ class MtsCommonTemperatureNumber(NumberParser):
 
     _attr_device_class = NumberParser.DeviceClass.TEMPERATURE
 
-    def __init__(self, *args: *InitArgs, **kwargs: Unpack[Args]):
+    def __init__(self, *args: "*InitArgs", **kwargs: "Unpack[Args]"):
         # TODO: this mess should be reorganized.
         # We could maybe create a thermostats dict in Device so that we can always
         # access those entities wherever since MtsClimate entities are needed here and there
@@ -119,7 +148,7 @@ class MtsCommonTemperatureExtNumber(MtsCommonTemperatureNumber):
         except AttributeError:
             self.sensor_warning = EnumParser(
                 self,
-                entity_key=f"{self.entity_key}_warning",
+                entity_key=f"{self.ns.slug_end}_warning",
                 ns_value=warning,
             )
         except KeyError:
@@ -132,7 +161,7 @@ class MtsCommonTemperatureExtNumber(MtsCommonTemperatureNumber):
         except AttributeError:
             self.switch = SwitchParser(
                 self,
-                entity_key=f"{self.entity_key}_switch",
+                entity_key=f"{self.ns.slug_end}_switch",
                 ns=self.ns,
                 is_on=self.available,
             )
@@ -216,9 +245,6 @@ class MtsSummerMode(SwitchParser):
     _INIT_key_value = SwitchParser.KeyValue(mc.KEY_MODE)
     _INIT_value_on = mc.MTS200_SUMMERMODE_COOL
     _INIT_value_off = mc.MTS200_SUMMERMODE_HEAT
-    _INIT_entity_key = (
-        f"{mn_t.Appliance_Control_Thermostat_SummerMode.slug}__{_INIT_key_value}"
-    )
 
     SUMMER_MODE_HVAC_MODES = {
         mc.MTS200_SUMMERMODE_HEAT: [
@@ -244,13 +270,27 @@ class MtsSummerMode(SwitchParser):
                 raise
 
 
-class MtsWindowOpened(BinarySensorParser):
-    # Specialized binary sensor for Thermostat.WindowOpened entity used in Mts200-Mts960(maybe).
+class MtsWindowOpened(PrecreatingMappingParser):
+    """Appliance.Control.Thermostat.WindowOpened:
+    {"windowOpened": [{"channel": 0, "status": 0, "detect": 1, "lmTime": 1794077090}]}
+    - status: window open state
+    - detect: open window detection enabled (mts200, mts200b, mts215b)
+    """
 
-    _INIT_entity_key = mc.KEY_WINDOWOPENED
-    _INIT_key_value = BinarySensorParser.KeyValue(mc.KEY_STATUS)
+    class StatusBinarySensor(BinarySensorParser):
+        # Specialized binary sensor for Thermostat.WindowOpened entity used in Mts200-Mts960(maybe).
 
-    _attr_device_class = BinarySensorParser.DeviceClass.WINDOW
+        _INIT_entity_key = mc.KEY_WINDOWOPENED
+        _INIT_key_value = BinarySensorParser.KeyValue(mc.KEY_STATUS)
+
+        _attr_device_class = BinarySensorParser.DeviceClass.WINDOW
+
+    _INIT_parser_defs = {
+        mc.KEY_STATUS: StatusBinarySensor,
+        mc.KEY_DETECT: SwitchParser.DEF(icon="mdi:window-open-variant"),
+    }
+    # always carried in the payload: pre-created at device setup
+    PRECREATED_KEYS = (mc.KEY_STATUS,)
 
 
 class MtsExternalSensorSwitch(SwitchParser):
@@ -263,6 +303,15 @@ class MtsExternalSensorSwitch(SwitchParser):
 
 
 class MtsHoldAction(SelectParser):
+    """Handles the 'hold' of the temperature setpoint. I'm not really sure but this should be a
+    feature allowing to 'override' current thermostat setpoint (especially when in schedule mode)
+    for a limited amount of time.
+    It should work like this:
+    mode == 0 : disabled ?
+    mode == 1 : until next schedule change
+    mode == 2 : on a timer as configured in the 'time' key for the command
+    This payload might also report an 'expire' key likely reporting when an 'hold' is in place
+    and the time it should expire."""
 
     if TYPE_CHECKING:
         number_time: NumberParser
@@ -275,33 +324,60 @@ class MtsHoldAction(SelectParser):
         mc.MTS_HOLDACTION_TIMER: "timer",
     }
 
-    __slots__ = ("number_time",)
+    _AUTO_DESTROY = ("number_time", "sensor_expire")
+    __slots__ = _AUTO_DESTROY
+
+    def __init__(self, *args, **kwargs):
+        SelectParser.__init__(self, *args, **kwargs)
+        self.number_time = NumberParser(
+            self,
+            entity_key="hold_action_time",
+            device_scale=1,
+            name="Hold action time",
+            device_class=NumberParser.DEVICE_CLASS_DURATION,
+            native_max_value=480,
+            native_min_value=0,
+            native_step=1,
+            native_unit_of_measurement=mlc.hac.UnitOfTime.MINUTES,
+        )
+        self.number_time.async_request_value = self._async_request_value_number_time
+        self.sensor_expire = SensorParser(
+            self,
+            ns=self.ns,
+            key_value=SensorParser.KeyValue(mc.KEY_EXPIRE),
+            name="Hold expire",
+            device_class=SensorParser.DeviceClass.TIMESTAMP,
+        )
 
     @override
     def __call__(self, payload: "mt.thermostat.HoldAction_C", /):
         self.update_device_value(payload[mc.KEY_MODE])
-        try:
-            time = payload[mc.KEY_TIME]  # type: ignore
-            self.number_time.update_device_value(time)
-        except AttributeError:
-            self.number_time = NumberParser(
-                self,
-                entity_key="hold_action_time",
-                device_scale=1,
-                ns_value=time,
-                name="Hold action time",
-                device_class=NumberParser.DEVICE_CLASS_DURATION,
-                native_unit_of_measurement=mlc.hac.UnitOfTime.MINUTES,
-            )
-            self.number_time.async_request_value = self._async_request_value_number_time
-        except KeyError:
-            pass
+        if mc.KEY_TIME in payload:
+            self.number_time.update_device_value(payload[mc.KEY_TIME])
+        if mc.KEY_EXPIRE in payload:
+            self.sensor_expire.update_native_value(self.parent.get_device_datetime(payload[mc.KEY_EXPIRE]))  # type: ignore
+        else:
+            self.sensor_expire.update_native_value(None)
 
-    async def _async_request_value_number_time(self, device_value, /):
+    @override
+    async def async_request_value(self, mode) -> None:
+        # Intercept HA service request to modify the entity value
+        await self.async_request_parse(
+            {
+                mc.KEY_MODE: mode,
+                mc.KEY_TIME: self.number_time.ns_value or 0,
+            }
+            if mode == mc.MTS_HOLDACTION_TIMER
+            else {
+                mc.KEY_MODE: mode,
+            }
+        )
+
+    async def _async_request_value_number_time(self, time, /):
         await self.async_request_parse(
             {
                 mc.KEY_MODE: mc.MTS_HOLDACTION_TIMER,
-                mc.KEY_TIME: device_value,
+                mc.KEY_TIME: time,
             }
         )
 
@@ -326,11 +402,30 @@ class MtsThermostatClimate(MtsClimate):
 
     class AdjustNumber(MtsCommonTemperatureNumber):
         """
-        Adjust temperature readings for mts200 and mts960.
+        Adjust temperature (and humidity when available) readings for mts200, mts300 and mts960.
         Manages Appliance.Control.Thermostat.Calibration:
         {"channel":0,"value":0 "min":-80,"max":80,"lmTime":1697010767} - mts200
+        {"channel":0,"value":0,"humiValue":0,"min":-100,"max":100,"lmTime":1794077077} - mts215b
         {"channel":0,"value":-270,"min":-2000,"max":2000} - mts960
         """
+
+        class AdjustHumidityNumber(NumberParser):
+            """Humidity calibration ('humiValue', %×10). The payload doesn't carry
+            min/max for humidity: the default range (±20%, whole steps) is the one used
+            in the Meross app.
+            """
+
+            _INIT_entity_key = "calibration_humidity"
+            _INIT_key_value = NumberParser.KeyValue(mc.KEY_HUMIVALUE)
+            _INIT_device_scale = 10
+
+            _attr_device_class = NumberParser.DeviceClass.HUMIDITY
+            _attr_native_max_value = 20
+            _attr_native_min_value = -20
+            _attr_native_step = 1
+
+        if TYPE_CHECKING:
+            number_calibration_humi: AdjustHumidityNumber | None
 
         _INIT_ns = mn_t.Appliance_Control_Thermostat_Calibration
 
@@ -339,3 +434,22 @@ class MtsThermostatClimate(MtsClimate):
         _attr_native_max_value = 8
         _attr_native_min_value = -8
         _attr_native_step = 0.1
+
+        __slots__ = ("number_calibration_humi",)
+
+        def __init__(self, *args, **kwargs):
+            self.number_calibration_humi = None
+            MtsCommonTemperatureNumber.__init__(self, *args, **kwargs)
+
+        @override
+        def __call__(self, payload: "mt.thermostat.Calibration_C", /):
+            # 'humiValue' is only carried by some devices (i.e. mts215b, mts300)
+            if mc.KEY_HUMIVALUE in payload:
+                humidity = payload[mc.KEY_HUMIVALUE]  # type: ignore
+                if self.number_calibration_humi is not None:
+                    self.number_calibration_humi.update_device_value(humidity)
+                else:
+                    self.number_calibration_humi = self.AdjustHumidityNumber(
+                        self, ns=self.ns, ns_value=humidity
+                    )
+            MtsCommonTemperatureNumber.__call__(self, payload)

@@ -5,7 +5,7 @@ from bleak.exc import BleakError
 from homeassistant.components import bluetooth as ha_bt, mqtt
 from homeassistant.core import SupportsResponse, callback
 from homeassistant.data_entry_flow import AbortFlow
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
@@ -13,7 +13,6 @@ from homeassistant.helpers import (
 )
 
 # import core modules instead of symbols to ease patching in a single place
-from . import ConfigEntryType, mqtt_profile as mlq
 from .. import const as mlc
 from ..merossclient import HostAddress
 from ..merossclient.client import Transport, bluetooth as m_bt
@@ -28,10 +27,19 @@ from ..merossclient.protocol.message import (
     json_loads,
 )
 from .manager import ConfigEntryManager
+from .mqtt_profile import MQTTConnection, MQTTProfile
 
 if TYPE_CHECKING:
 
-    from typing import Any, Callable, Coroutine, Final, Literal, Unpack
+    from typing import (
+        Any,
+        Callable,
+        Coroutine,
+        Final,
+        NotRequired,
+        TypedDict,
+        Unpack,
+    )
 
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import (
@@ -48,11 +56,11 @@ if TYPE_CHECKING:
     from .meross_profile import MerossProfile
 
 
-class HAMQTTConnection(mlq.MQTTConnection):
+class HAMQTTConnection(MQTTConnection):
 
     if TYPE_CHECKING:
 
-        class ConnectArgs(mlq.MQTTConnection.ConnectArgs):
+        class ConnectArgs(MQTTConnection.ConnectArgs):
             pass
 
         parent: Final["ComponentApi"]  # type: ignore[override]
@@ -70,7 +78,7 @@ class HAMQTTConnection(mlq.MQTTConnection):
     )
 
     def __init__(self, api: "ComponentApi", /):
-        mlq.MQTTConnection.__init__(
+        MQTTConnection.__init__(
             self,
             HostAddress("homeassistant", 0),
             api,
@@ -80,6 +88,7 @@ class HAMQTTConnection(mlq.MQTTConnection):
         self._mqtt_disconnected_unsub = None
         self._mqtt_connected_unsub = None
         self._mqtt_subscribe_future = None
+        api._mqttconnection = self
 
     @override  # MQTTConnection
     async def async_connect(self, /, **kwargs: "Unpack[ConnectArgs]"):
@@ -150,17 +159,22 @@ class HAMQTTConnection(mlq.MQTTConnection):
         /,
         **kwargs: "Unpack[HAMQTTConnection.RequestRawArgs]",
     ):
+        if not self.is_connected:
+            raise MerossTransportError(self, "Disconnected", request=message)
+        if not self.allow_publish:
+            raise MerossTransportError(
+                self, "Publishing not allowed in configuration", request=message
+            )
+
         self.on_tx(message)
         try:
             await mqtt.async_publish(
                 self.parent.hass,
-                mc.TOPIC_REQUEST.format(kwargs["uuid"]),
+                mc.TOPIC_REQUEST.format(kwargs.get("uuid", message.uuid)),
                 message.json,
             )
         except Exception as e:
-            raise MerossTransportError(
-                self, request=message, uuid=kwargs["uuid"]
-            ) from e
+            raise MerossTransportError(self, request=message) from e
         self.on_publish()
 
     # interface: self
@@ -181,7 +195,7 @@ class HAMQTTConnection(mlq.MQTTConnection):
                 self.id.port = conf.get(mlc.hac.CONF_PORT, mqtt.const.DEFAULT_PORT)
                 self.configure_logger()
 
-        mlq.MQTTConnection.on_connect(self)
+        MQTTConnection.on_connect(self)
 
     # these handlers are used to manage session establishment on MQTT.
     # They are typically sent by the device when they connect to the broker
@@ -217,13 +231,7 @@ class HAMQTTConnection(mlq.MQTTConnection):
         if message.method == mc.METHOD_SET:
             self.create_task(
                 self.async_publish_raw(
-                    MerossAckReply(
-                        message,
-                        {},
-                        key,
-                        mc.TOPIC_RESPONSE.format(uuid),
-                    ),
-                    uuid=uuid,
+                    MerossAckReply(message, {}, key, mc.TOPIC_RESPONSE.format(uuid))
                 ),
                 "._handle_Appliance_Control_Bind",
                 eager_start=True,
@@ -237,10 +245,7 @@ class HAMQTTConnection(mlq.MQTTConnection):
         # if not replied (see #346)
         if message.method == mc.METHOD_PUSH:
             self.create_task(
-                self.async_publish_raw(
-                    MerossPushReply(message, message.payload),
-                    uuid=message.uuid,
-                ),
+                self.async_publish_raw(MerossPushReply(message, message.payload)),
                 "._handle_Appliance_Control_ConsumptionConfig",
                 eager_start=True,
             )
@@ -258,8 +263,7 @@ class HAMQTTConnection(mlq.MQTTConnection):
                 self.async_publish_raw(
                     MerossPushReply(
                         message, {mc.KEY_CLOCK: {mc.KEY_TIMESTAMP: int(self.time())}}
-                    ),
-                    uuid=message.uuid,
+                    )
                 ),
                 "._handle_Appliance_System_Clock",
                 eager_start=True,
@@ -272,10 +276,10 @@ HAMQTTConnection.SESSION_HANDLERS = {
     mn.Appliance_Control_Bind: HAMQTTConnection._handle_Appliance_Control_Bind,
     mn.Appliance_Control_ConsumptionConfig: HAMQTTConnection._handle_Appliance_Control_ConsumptionConfig,
     mn.Appliance_System_Clock: HAMQTTConnection._handle_Appliance_System_Clock,
-} | mlq.MQTTConnection.SESSION_HANDLERS  # type: ignore
+} | MQTTConnection.SESSION_HANDLERS  # type: ignore
 
 
-class ComponentApi(mlq.MQTTProfile):
+class ComponentApi(MQTTProfile):
     """
     central meross_lan management (singleton) class which handles devices
     and MQTT discovery and message routing
@@ -320,7 +324,7 @@ class ComponentApi(mlq.MQTTProfile):
             while True:
                 try:
                     self.descriptor = await self.async_identify()  # type: ignore
-                    self.uuid = uuid = self.descriptor.uuid  # type: ignore
+                    self.uuid = uuid = self.descriptor.id  # type: ignore
                     for _bt_device in api._bt_devices.values():
                         if (_bt_device is not self) and (_bt_device.uuid == uuid):
                             # an existing device has a new bt address
@@ -432,7 +436,7 @@ class ComponentApi(mlq.MQTTProfile):
         config_entries: Final
         flow_manager: Final
 
-        _mqtt_connection: HAMQTTConnection | None
+        _mqttconnection: HAMQTTConnection | None
 
         _bt_devices: Final[dict[str, BTClient]]
 
@@ -448,7 +452,6 @@ class ComponentApi(mlq.MQTTProfile):
         "issue_registry",
         "config_entries",
         "flow_manager",
-        "_mqtt_connection",
         "_bt_devices",
     )
 
@@ -490,12 +493,11 @@ class ComponentApi(mlq.MQTTProfile):
         self.issue_registry = ir.async_get(hass)
         self.config_entries = hass.config_entries
         self.flow_manager = hass.config_entries.flow
-        self._mqtt_connection = None
         for config_entry in self.config_entries.async_entries(mlc.DOMAIN):
-            match ConfigEntryType.get_type_and_id(config_entry.unique_id):
-                case (ConfigEntryType.DEVICE, device_id):
+            match mlc.ConfigEntryType.get_type_and_id(config_entry.unique_id):
+                case (mlc.ConfigEntryType.DEVICE, device_id):
                     self.devices[device_id] = None
-                case (ConfigEntryType.PROFILE, profile_id):
+                case (mlc.ConfigEntryType.PROFILE, profile_id):
                     self.profiles[profile_id] = None
         self._bt_devices = {}
         self.api = self  # type: ignore
@@ -522,7 +524,7 @@ class ComponentApi(mlq.MQTTProfile):
 
         Loggable.create_task = _create_task  # type: ignore
 
-        mlq.MQTTProfile.__init__(
+        MQTTProfile.__init__(
             self,
             mlc.CONF_PROFILE_ID_LOCAL,
             self,
@@ -536,21 +538,19 @@ class ComponentApi(mlq.MQTTProfile):
             service_call: "ServiceCall",
         ) -> "ServiceResponse":
             service_response = {}
-            device_id = service_call.data.get(mlc.CONF_DEVICE_ID)
-            host = service_call.data.get(mlc.CONF_HOST)
+            service_data = service_call.data
+            device_id = service_data.get(mlc.CONF_DEVICE_ID)
+            host = service_data.get(mlc.CONF_HOST)
             if not device_id and not host:
                 raise HomeAssistantError(
                     "Missing both device_id and host: provide at least one valid entry"
                 )
-            try:
-                protocol = Transport.from_str(service_call.data[mlc.CONF_PROTOCOL])
-            except KeyError:
-                protocol = Transport.AUTO
-            namespace = service_call.data[mc.KEY_NAMESPACE]
-            method = service_call.data.get(mc.KEY_METHOD, mc.METHOD_GET)
-            key = service_call.data.get(mlc.CONF_KEY)
-            if mc.KEY_PAYLOAD in service_call.data:
-                payload = service_call.data[mc.KEY_PAYLOAD]
+            protocol = Transport.from_str(service_data.get(mlc.CONF_PROTOCOL))
+            namespace = service_data[mc.KEY_NAMESPACE]
+            method = service_data.get(mc.KEY_METHOD, mc.METHOD_GET)
+            key = service_data.get(mlc.CONF_KEY)
+            if mc.KEY_PAYLOAD in service_data:
+                payload = service_data[mc.KEY_PAYLOAD]
                 if type(payload) is str:
                     try:
                         payload = json_loads(payload)
@@ -593,7 +593,7 @@ class ComponentApi(mlq.MQTTProfile):
                 )
 
             async def _async_device_request(device: "Device"):
-                _client = device._clients.get(protocol) or device._clients.get(
+                _client = device.clients.get(protocol) or device.clients.get(
                     device.transport
                 )
                 if not _client:
@@ -621,7 +621,7 @@ class ComponentApi(mlq.MQTTProfile):
                     return await _async_bluetooth_request(_bt_device)
                 if (
                     protocol in (Transport.AUTO, Transport.MQTT)
-                    and (mqtt_connection := self._mqtt_connection)
+                    and (mqtt_connection := self._mqttconnection)
                     and mqtt_connection.is_connected
                 ):
                     service_response["request"] = request = MerossRequest(
@@ -690,9 +690,8 @@ class ComponentApi(mlq.MQTTProfile):
                 await profile.async_shutdown()
             for bt_device in tuple(self._bt_devices.values()):
                 await bt_device.async_shutdown()
-            await mlq.MQTTProfile.async_shutdown(self)
+            await MQTTProfile.async_shutdown(self)
             await HttpClient.async_shutdown_session()
-            self._mqtt_connection = None
             del self.device_registry  # type: ignore
             del self.entity_registry  # type: ignore
             del self.issue_registry  # type: ignore
@@ -731,8 +730,13 @@ class ComponentApi(mlq.MQTTProfile):
         self.key = config.get(mlc.CONF_KEY) or ""
         self.obfuscate = config.get(mlc.CONF_OBFUSCATE, True)
         self.configure_logger()
-        await mlq.MQTTProfile.async_setup_entry(self, hass, config_entry)
-        self.mqtt_connection.entry_update_listener(self)
+        mqttconnection = self.mqttconnection
+        mqttconnection.configure_logger()
+        if mqttconnection.sensor_connection:
+            mqttconnection.sensor_connection.configure_logger()
+        if not await mqttconnection.async_connect():
+            raise ConfigEntryNotReady("MQTT unavailable")
+        await MQTTProfile.async_setup_entry(self, hass, config_entry)
 
     # interface: MQTTProfile
     @property
@@ -756,15 +760,13 @@ class ComponentApi(mlq.MQTTProfile):
         return "0"
 
     @override
-    def get_connection(self, device: "Device"):
-        return self.mqtt_connection
+    def get_connection(self, device: "Device") -> MQTTConnection | None:
+        return self._mqttconnection or HAMQTTConnection(self)
 
     # interface: self
     @property
-    def mqtt_connection(self):
-        if not (mqtt_connection := self._mqtt_connection):
-            self._mqtt_connection = mqtt_connection = HAMQTTConnection(self)
-        return mqtt_connection
+    def mqttconnection(self):
+        return self._mqttconnection or HAMQTTConnection(self)
 
     def get_config_entry(self, unique_id: str):
         """Gets the configured entry if it exists."""
@@ -773,9 +775,12 @@ class ComponentApi(mlq.MQTTProfile):
                 mlc.DOMAIN, unique_id
             )
         except AttributeError:
-            for config_entry in self.config_entries.async_entries(mlc.DOMAIN):
-                if config_entry.unique_id == unique_id:
-                    return config_entry
+            for config_entry in (
+                entry
+                for entry in self.config_entries.async_entries(mlc.DOMAIN)
+                if entry.unique_id == unique_id
+            ):
+                return config_entry
             return None
 
     def get_config_flow(self, unique_id: str):
@@ -787,6 +792,79 @@ class ComponentApi(mlq.MQTTProfile):
         ):
             return progress
         return None
+
+    if mlc.HA_VERSION >= (2026, 11):
+        # dr.DeviceInfo migrated to dataclass
+        def get_or_create_device_entry(
+            self, config_entry_id: str, device_info: dr.DeviceInfo
+        ):
+            return self.device_registry.async_get_or_create_from_info(
+                config_entry_id=config_entry_id, device_info=device_info
+            )
+
+        def get_or_create_child_device_entry(
+            self,
+            config_entry_id: str,
+            device_entry: dr.DeviceEntry,
+            device_info: dr.DeviceInfo,
+        ):
+            device_info.via_device_id = device_entry.id
+            return self.device_registry.async_get_or_create_from_info(
+                config_entry_id=config_entry_id, device_info=device_info
+            )
+
+    elif mlc.HA_VERSION >= (2026, 8):
+        # dr.DeviceInfo still a TypedDict - deprecated "via_device"
+        def get_or_create_device_entry(
+            self, config_entry_id: str, device_info: dr.DeviceInfo
+        ):
+            return self.device_registry.async_get_or_create(
+                config_entry_id=config_entry_id, **device_info
+            )
+
+        def get_or_create_child_device_entry(
+            self,
+            config_entry_id: str,
+            device_entry: dr.DeviceEntry,
+            device_info: dr.DeviceInfo,
+        ):
+            device_info["via_device_id"] = device_entry.id
+            return self.device_registry.async_get_or_create(
+                config_entry_id=config_entry_id, **device_info
+            )
+
+    else:
+        # Legacy - dr.DeviceInfo still a TypedDict
+        def get_or_create_device_entry(
+            self, config_entry_id: str, device_info: dr.DeviceInfo
+        ):
+            return self.device_registry.async_get_or_create(
+                config_entry_id=config_entry_id, **device_info
+            )
+
+        def get_or_create_child_device_entry(
+            self,
+            config_entry_id: str,
+            device_entry: dr.DeviceEntry,
+            device_info: dr.DeviceInfo,
+        ):
+            device_info["via_device"] = next(iter(device_entry.identifiers))
+            return self.device_registry.async_get_or_create(
+                config_entry_id=config_entry_id, **device_info
+            )
+
+    if mlc.HA_VERSION >= (2026, 8):
+        # Device identifiers unique within a ConfigEntry
+        def get_device_entry(self, identifier: tuple[str, str], config_entry_id: str):
+            return self.device_registry.async_get_device_by_identifier(
+                identifier,
+                config_entry_id,
+            )
+
+    else:
+
+        def get_device_entry(self, identifier: tuple[str, str], config_entry_id: str):
+            return self.device_registry.async_get_device(identifiers={identifier})
 
     def get_bt_client(self, uuid: str):
         for bt_device in self._bt_devices.values():

@@ -15,7 +15,6 @@ from custom_components.meross_lan.merossclient import (
     get_element_by_index_safe,
     get_macaddress_from_uuid,
     merge_dicts,
-    update_dict_strict,
     update_dict_strict_by_index,
 )
 from custom_components.meross_lan.merossclient.client.http import HttpClient
@@ -32,12 +31,13 @@ from custom_components.meross_lan.merossclient.protocol.message import (
 
 if TYPE_CHECKING:
     from io import TextIOWrapper
-    from typing import Any, ClassVar, Mapping, NotRequired, TypedDict, Unpack
+    from typing import Any, Callable, ClassVar, Mapping, NotRequired, TypedDict, Unpack
 
     import paho.mqtt.client as mqtt
 
     from custom_components.meross_lan.merossclient.protocol import types as mt
     from custom_components.meross_lan.merossclient.protocol.types import (
+        JsonType,
         MerossHeaderType,
         MerossPayloadType,
     )
@@ -53,9 +53,9 @@ class EmulatorDescriptor(DeviceDescriptor):
             userId: NotRequired[int]
             timezone: NotRequired[str]
 
-        namespaces: "dict[str, MerossPayloadType]"
+        namespaces: dict[str, MerossPayloadType]
 
-    __slots__ = ("namespaces",)
+    __slots__ = "namespaces"
 
     def __init__(
         self,
@@ -112,19 +112,17 @@ class EmulatorDescriptor(DeviceDescriptor):
             # 2 'auto' rows carrying ns.All and ns.Ability from config
             version = 0
             _import_legacy_config(row)
+        elif row[2] == "auto":
+            # Version 1: no column headers - trace starting with
+            # 2 'auto' rows carrying ns.All and ns.Ability from config
+            version = 1
+            _import_legacy_config(row)
         else:
-            match row[2]:  # 'protocol' column
-                case "auto":
-                    # Version 1: no column headers - trace starting with
-                    # 2 'auto' rows carrying ns.All and ns.Ability from config
-                    version = 1
-                    _import_legacy_config(row)
-                case "protocol":
-                    # Version 2 (and on): we have column headers
-                    columns = row
-                    row = next(f).split("\t")
-                    # first data row contains an 'HEADER' i.e. 'diagnostic like' dict
-                    version = self._import_config(json_loads(row[-1]))
+            # Version 2 (and on): we have column headers
+            columns = row
+            row = next(f).split("\t")
+            # first data row contains an 'HEADER' i.e. 'diagnostic like' dict
+            version = self._import_config(json_loads(row[-1]))
 
         for line in f:
             row = line.split("\t")
@@ -279,6 +277,13 @@ class Emulator:
         will be 'explored' in MerossEmulator.__init__."""
         NAMESPACES_DEFAULT_IGNORE: ClassVar[tuple[mn.Namespace, ...]]
 
+        type NSStateCallback[_T: mt.JsonMapping] = Callable[
+            [mn.Namespace, _T, mt.JsonMapping], None
+        ]
+        """Callback signature used when dispatching an ns state update:
+        def mycallback(ns: mn.Namespace, new_state: mt.JsonMapping, changed: mt.JsonMapping)."""
+        _ns_state_callbacks: dict[mn.Namespace, list[NSStateCallback]]
+
     DEFAULT_KEY = mlc.PARAM_DEFAULT_KEY
     DEFAULT_UUID = "00000000000000000000000000000000"
 
@@ -309,8 +314,10 @@ class Emulator:
         "mqtt_client",
         "mqtt_connected",
         "_scheduler_unsub",
+        "_ns_state_callbacks",
         "_tzinfo",
         "_cipher",
+        "boot_epoch",
         "__dict__",
     )
 
@@ -319,7 +326,6 @@ class Emulator:
         self.key = kwargs.get("key") or Emulator.DEFAULT_KEY
         self.descriptor = descriptor
         self.namespaces = namespaces = descriptor.namespaces
-
         # Sanitization
         namespaces_default: "Emulator.NSDefault" = {}
         namespaces_default_ignore = []
@@ -362,7 +368,7 @@ class Emulator:
 
                 if ns in namespaces_default:
                     _nsdefaultmode, _payload = namespaces_default[ns]
-                    self.update_namespace_state(ns, _nsdefaultmode, _payload)
+                    self.init_namespace_state(ns, _nsdefaultmode, _payload)
                     continue
 
                 # no default state set in NAMESPACES_DEFAULT
@@ -386,17 +392,20 @@ class Emulator:
                     case _:
                         pass
 
-        self.topic_response = mc.TOPIC_RESPONSE.format(descriptor.uuid)
+        self.topic_response = mc.TOPIC_RESPONSE.format(descriptor.id)
         self.mqtt_client: MQTTDeviceClient = None  # type: ignore
         self.mqtt_connected = None
         self._scheduler_unsub = None
+        self._ns_state_callbacks = {}
         self._tzinfo: ZoneInfo | None = None
         self._cipher = (
-            HttpClient.Cipher(descriptor.uuid, self.key, descriptor.macAddress)
+            HttpClient.Cipher(descriptor.id, self.key, descriptor.macAddress)
             if mn.Appliance_Encrypt_ECDHE in descriptor.ability
             else None
         )
         self.update_epoch()
+        self.boot_epoch = self.epoch
+        # emulated device boot time: used to compute the uptime in Appliance.System.Debug
 
     async def async_startup(self, *, enable_scheduler: bool, enable_mqtt: bool):
         """Delayed initialization for async stuff."""
@@ -414,6 +423,7 @@ class Emulator:
         if self._scheduler_unsub:
             self._scheduler_unsub.cancel()
             self._scheduler_unsub = None
+        self._ns_state_callbacks.clear()
         if self.mqtt_client:
             await self._async_mqtt_shutdown()
 
@@ -438,7 +448,7 @@ class Emulator:
 
     @property
     def uuid(self):
-        return self.descriptor.uuid
+        return self.descriptor.id
 
     def update_epoch(self):
         """
@@ -526,11 +536,11 @@ class Emulator:
                 response_method = mc.METHOD_SETACK
                 response_payload = {mc.KEY_MULTIPLE: multiple}
             else:
-                try:
-                    response_method, response_payload = getattr(
-                        self, f"_{method}_{namespace.replace('.', '_')}"
-                    )(header, payload)
-                except AttributeError:
+                if handler := getattr(
+                    self, f"_{method}_{namespace.replace('.', '_')}", None
+                ):
+                    response_method, response_payload = handler(header, payload)
+                else:
                     response_method, response_payload = self._handler_default(
                         method, namespace, payload
                     )
@@ -645,37 +655,9 @@ class Emulator:
                         return mc.METHOD_SETACK, {}
 
                 key_payload = payload[ns_key]
-                p_state = self.namespaces[ns][ns_key]
-
-                match ns.payload_set:
-                    case mn.PayloadType.LIST_IDX:
-                        assert type(key_payload) is list
-                        for p_payload_channel in key_payload:
-                            update_dict_strict_by_index(
-                                p_state, p_payload_channel, ns.index_type
-                            )
-                    case mn.PayloadType.DICT_IDX:
-                        if type(p_state) is list:
-                            update_dict_strict_by_index(
-                                p_state, key_payload, ns.index_type
-                            )
-                        else:
-                            update_dict_strict_by_index(
-                                [p_state], key_payload, ns.index_type
-                            )
-                    case mn.PayloadType.DICT:
-                        assert type(key_payload) is dict
-                        update_dict_strict(p_state, key_payload)
-                    case _:
-                        raise Exception(
-                            f"ns.payload_set({ns.payload_set}) not supported  for {namespace}"
-                        )
-
-                if self.mqtt_connected and ns.has_psh:
-                    # TODO: generalize to every namespace update (also in mixins)
-                    # by implementing some interception of update_dict_strict and
-                    # update_dict_strict_by_key. Then, only push if the state changed
-                    self.mqtt_publish_push(namespace, {ns_key: p_state})
+                assert type(key_payload) is ns.payload_set.type
+                for indexed_payload in extract_dict_payloads(key_payload):
+                    self.update_namespace_state(ns, indexed_payload)
 
                 return mc.METHOD_SETACK, {}
 
@@ -739,17 +721,13 @@ class Emulator:
         return mc.METHOD_SETACK, {}
 
     def _SETACK_Appliance_Control_Bind(self, header, payload, /):
-        self.mqtt_publish_push(
+        self.mqtt_publish_push_ns(
             mn.Appliance_System_Report,
-            {
-                mn.Appliance_System_Report.key: [
-                    {mc.KEY_TYPE: 1, mc.KEY_VALUE: 0, mc.KEY_TIMESTAMP: self.epoch}
-                ]
-            },
+            [{mc.KEY_TYPE: 1, mc.KEY_VALUE: 0, mc.KEY_TIMESTAMP: self.epoch}],
         )
-        self.mqtt_publish_push(
+        self.mqtt_publish_push_ns(
             mn.Appliance_System_Time,
-            {mn.Appliance_System_Time.key: self.descriptor.time},
+            self.descriptor.time,
         )
         return None, None
 
@@ -759,33 +737,46 @@ class Emulator:
         return mc.METHOD_GETACK, {mc.KEY_TOGGLE: self._get_control_key(mc.KEY_TOGGLE)}
 
     def _SET_Appliance_Control_Toggle(self, header, payload, /):
-        # only acual example of this usage comes from legacy firmwares
+        # only actual example of this usage comes from legacy firmwares
         # carrying state in all->control
         self._get_control_key(mc.KEY_TOGGLE)[mc.KEY_ONOFF] = payload[mc.KEY_TOGGLE][
             mc.KEY_ONOFF
         ]
         return mc.METHOD_SETACK, {}
 
+    def _SET_Appliance_Control_Upgrade(self, header, payload, /):
+        return mc.METHOD_SETACK, {}
+
     def _GET_Appliance_System_Debug(self, header, payload, /):
         firmware = self.descriptor.firmware
+        epoch = int(self.epoch)
+        uptime = max(epoch - self.boot_epoch, 0)
         return mc.METHOD_GETACK, {
             mc.KEY_DEBUG: {
                 mc.KEY_SYSTEM: {
                     mc.KEY_VERSION: firmware.get(mc.KEY_VERSION),
-                    "sysUpTime": "169h52m27s",
+                    "sysUpTime": f"{uptime // 3600}h{uptime % 3600 // 60}m{uptime % 60}s",
+                    "UTC": epoch,
                     "localTimeOffset": 0,
                     "localTime": "Sun Mar 10 13:19:09 2024",
                     "suncalc": "6:6;18:13",
+                    "memTotal": 3958496,
+                    "memFree": 3562976,
+                    "memMini": 3548256,
                 },
                 mc.KEY_NETWORK: {
                     "linkStatus": "connected",
+                    "snr": 36,
+                    "channel": 11,
                     mc.KEY_SIGNAL: 70,
+                    "rssi": -65,
                     "ssid": "######0",
                     mc.KEY_GATEWAYMAC: firmware.get(mc.KEY_WIFIMAC),
                     mc.KEY_INNERIP: firmware.get(mc.KEY_INNERIP),
                     "wifiDisconnectCount": 0,
                 },
                 mc.KEY_CLOUD: {
+                    "linkStatus": "connected",
                     mc.KEY_ACTIVESERVER: firmware.get(mc.KEY_SERVER),
                     mc.KEY_MAINSERVER: firmware.get(mc.KEY_SERVER),
                     mc.KEY_MAINPORT: firmware.get(mc.KEY_PORT),
@@ -836,21 +827,30 @@ class Emulator:
         self._scheduler_unsub = self.loop.call_later(30, self._scheduler)
         self.update_epoch()
 
+    def register_state_callback(self, ns: mn.Namespace, callback: "NSStateCallback"):
+        """Installs a callback to be called whenever a namespace state is
+        updated through 'update_namespace_state'."""
+        if ns in self._ns_state_callbacks:
+            self._ns_state_callbacks[ns].append(callback)
+        else:
+            self._ns_state_callbacks[ns] = [callback]
+
     def get_namespace_state(self, ns: mn.Namespace, *key_values):
         return get_element_by_index(
             self.namespaces[ns][ns.key], ns.index_type.get(*key_values)
         )
 
-    def update_namespace_state(
+    def init_namespace_state(
         self,
         ns: mn.Namespace,
         nsdefaultmode: NSDefaultMode,
         payload: dict | list,
         /,
     ):
-        """updates the current state (stored in namespace key) eventually creating a default.
+        """Initializes the current state (stored in namespace key) eventually creating a default.
         Useful when sanitizing mixin state during init should the trace miss some well-known namespaces info
         """
+        assert ns in self.descriptor.ability, "{ns} not present in abilities"
         try:
             p_namespace = self.namespaces[ns]
         except KeyError:
@@ -885,7 +885,29 @@ class Emulator:
 
         return p_namespace
 
-    def mqtt_publish_push(self, namespace: str, payload: dict):
+    def update_namespace_state[_T: "mt.JsonMapping"](
+        self, ns: mn.Namespace, payload: _T, /
+    ) -> tuple[_T, _T]:
+        """Given a payload dict (either indexed or not depending on ns grammar) scans
+        current namespaces state and updates the corresponding entry returning the
+        updated (or not) one and the eventual changes (see 'update_dict_strict')."""
+        p_state, p_changed = update_dict_strict_by_index(
+            self.namespaces[ns][ns.key], payload, ns.index_type
+        )
+        if p_changed:
+            if self.mqtt_connected and ns.has_psh:
+                # We still haven't properly normalized the PUSH payload structure.
+                # Here we assume it more or less follows the payload layout (list or dict) of the
+                # relative GET verb
+                self.mqtt_publish_push_ns(
+                    ns, [p_state] if ns.payload_get.type is list else p_state
+                )
+            if ns in self._ns_state_callbacks:
+                for callback in self._ns_state_callbacks[ns]:
+                    callback(ns, p_state, p_changed)
+        return p_state, p_changed
+
+    def mqtt_publish_push(self, namespace: str, payload: "MerossPayloadType"):
         """
         Used to async (PUSH) state changes to MQTT: the execution is actually delayed so
         that any current message parsing/reply completes before publishing this.
@@ -902,6 +924,10 @@ class Emulator:
         ).json
         self._log_message("TX(MQTT)", message)
         mqtt_client.publish(mqtt_client.topic_publish, message)
+
+    def mqtt_publish_push_ns(self, ns: mn.Namespace, payload: JsonType):
+        """Little helper to make mqtt_publish invocation less boilerplated."""
+        self.mqtt_publish_push(ns, {ns.key: payload})
 
     async def _async_mqtt_setup(self):
         self.mqtt_client = mqtt_client = MQTTDeviceClient(

@@ -23,7 +23,30 @@
                 }
             }
         },
+        "binary_sensor": {
+            "appliance_system_debug-cloud_linkstatus": {
+                "name": "Cloud-Verbindung"
+            }
+        },
         "sensor": {
+            "appliance_system_debug-system_sysuptime": {
+                "name": "Betriebszeit"
+            },
+            "appliance_system_debug-network_rssi": {
+                "name": "WLAN-RSSI"
+            },
+            "appliance_system_debug-network_channel": {
+                "name": "WLAN-Kanal"
+            },
+            "appliance_system_debug-network_wifidisconnectcount": {
+                "name": "WLAN-Verbindungsabbrüche"
+            },
+            "appliance_system_debug-cloud_sysdisconnectcount": {
+                "name": "Cloud-Verbindungsabbrüche"
+            },
+            "appliance_system_debug-system_memfree": {
+                "name": "Freier Speicher"
+            },
             "smoke_alarm_status": {
                 "state": {
                     "error_temperature": "Fehler: Temperatursensor",
@@ -81,10 +104,10 @@
         },
         "number": {
             "calibration_humidity": {
-                "name": "Calibration (humidity)"
+                "name": "Kalibrierung (Luftfeuchtigkeit)"
             },
             "calibration_temperature": {
-                "name": "Calibration (temperature)"
+                "name": "Kalibrierung (Temperatur)"
             },
             "temperature_comfort": {
                 "name": "Preset comfort"
@@ -118,6 +141,12 @@
             }
         },
         "switch": {
+            "appliance_control_screen_brightness-standbyview": {
+                "name": "Vereinfachte Standby-Anzeige"
+            },
+            "appliance_control_thermostat_windowopened-detect": {
+                "name": "Erkennung offener Fenster"
+            },
             "frost_switch": {
                 "name": "Frostschutz"
             },

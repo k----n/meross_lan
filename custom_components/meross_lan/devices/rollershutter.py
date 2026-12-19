@@ -93,7 +93,7 @@ class RollerShutter(Cover.RestoreEntity, Cover):
             setattr(
                 self,
                 f"number_{_key_value}",
-                self.__class__.NUMBER_CONFIG_DEF(
+                self.NUMBER_CONFIG_DEF(
                     self,
                     entity_key=f"config_{_key_value}",
                     ns=ns_config,
@@ -108,11 +108,6 @@ class RollerShutter(Cover.RestoreEntity, Cover):
             )
         except KeyError:
             pass
-
-        # ToggleX behavior in cover (garage/rollershutter) is not very clear
-        # most devices expose the ns in abilities and maybe also channel indexes in digest
-        # but the effect of toggling is unknown. We just silence any incoming message here.
-        device.register_togglex_channel(self)
 
     def set_unavailable(self):
         self._mrs_state = None
@@ -325,8 +320,10 @@ class RollerShutter(Cover.RestoreEntity, Cover):
 
     @override
     def _transition_callback(self):
+        device = self.parent
         if (
-            self.parent.transport is Transport.HTTP and not self.parent.mqtt_active
+            device.transport is Transport.HTTP
+            and not (device.mqtt and device.mqtt.is_connected)
         ) or (self._mrs_state == mc.ROLLERSHUTTER_STATE_IDLE):
             self.create_task(
                 self._async_read_state(), "._transition_callback", eager_start=True
@@ -350,8 +347,6 @@ class RollerShutterAdjustSwitch(SwitchParser):
     _INIT_key_value = SwitchParser.KeyValue(mc.KEY_VALUE)
     _INIT_value_on = 1
     _INIT_value_off = 2
-
-    _INIT_entity_key = f"{mn.Appliance_RollerShutter_Adjust.slug}__{_INIT_key_value}"
 
     _attr_name = "Auto Calibration"
 

@@ -14,13 +14,6 @@ from freezegun.api import freeze_time
 from homeassistant import config_entries as ce, const as hac
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant.common import (
-    MockConfigEntry,
-    async_fire_time_changed_exact,
-)
-from pytest_homeassistant.test_util.aiohttp import (
-    AiohttpClientMockResponse,
-)
 
 from custom_components.meross_lan import const as mlc
 from custom_components.meross_lan.config_flow import ConfigFlow
@@ -42,6 +35,42 @@ from custom_components.meross_lan.merossclient.protocol.message import json_load
 import emulator
 
 from . import const as tc
+
+if mlc.HA_VERSION >= (2026, 11):
+    # start using 'official' pytest_homeassistant
+    PYTEST_HOMEASSISTANT_PLUGIN = "pytest_homeassistant"
+    from pytest_homeassistant.common import (
+        MockConfigEntry,
+        async_fire_mqtt_message,
+        async_fire_time_changed_exact,
+        flush_store,
+    )
+    from pytest_homeassistant.components.recorder.common import (
+        async_wait_recording_done,
+    )
+    from pytest_homeassistant.test_util.aiohttp import (
+        AiohttpClientMocker,
+        AiohttpClientMockResponse,
+        mock_aiohttp_client,
+    )
+
+else:
+    PYTEST_HOMEASSISTANT_PLUGIN = "pytest_homeassistant_custom_component"
+
+    from pytest_homeassistant_custom_component.common import (  # type: ignore
+        MockConfigEntry,
+        async_fire_mqtt_message,
+        async_fire_time_changed_exact,
+        flush_store,
+    )
+    from pytest_homeassistant_custom_component.components.recorder.common import (  # type: ignore
+        async_wait_recording_done,
+    )
+    from pytest_homeassistant_custom_component.test_util.aiohttp import (  # type: ignore
+        AiohttpClientMocker,
+        AiohttpClientMockResponse,
+        mock_aiohttp_client,
+    )
 
 if TYPE_CHECKING:
     from typing import (
@@ -81,9 +110,6 @@ if TYPE_CHECKING:
     MqttMockHAClientGenerator = Callable[..., Coroutine[Any, Any, MqttMockHAClient]]
 
     from pytest import CaptureFixture, FixtureRequest, LogCaptureFixture
-    from pytest_homeassistant.test_util.aiohttp import (
-        AiohttpClientMocker,
-    )
 
     from custom_components.meross_lan.helpers.component_api import ComponentApi
     from custom_components.meross_lan.helpers.device import Device
@@ -92,7 +118,7 @@ if TYPE_CHECKING:
         MerossMessage,
         MerossResponse,
     )
-    from emulator import Emulator, EmulatorDescriptor, build_emulator_kwargs
+    from emulator import Emulator, build_emulator_kwargs, build_emulators_kwargs
 
 LOGGER = logging.getLogger("meross_lan.tests")
 
@@ -411,13 +437,13 @@ class LogManager:
 
     def __init__(self, request: "FixtureRequest"):
         self.request = request
-        for fixture in self.__class__.REQUESTED_FIXTURES:
+        for fixture in self.REQUESTED_FIXTURES:
             setattr(
                 self,
                 fixture,
                 request.getfixturevalue(fixture),
             )
-        for fixture in self.__class__.OPTIONAL_FIXTURES:
+        for fixture in self.OPTIONAL_FIXTURES:
             setattr(
                 self,
                 fixture,
@@ -468,7 +494,7 @@ class LogManager:
 
     def flush_logs(self, context_tag: str):
         if (capsys := self.capsys) and (caplog := self.caplog):
-            for ignored in self.__class__.IGNORED_LOGS:
+            for ignored in self.IGNORED_LOGS:
                 self.pop_logs(**ignored._asdict())
             # this might be overkill since this code only runs in 'call' phase
             phases = ("setup", "call", "teardown")
@@ -524,7 +550,7 @@ class ConfigEntryMocker(contextlib.AbstractAsyncContextManager, LogManager):
             _msg = msg % (
                 args + logging.extract_obfuscated_kwargs(self.obfuscate, kwargs)
             )
-            for exc, pattern in self.__class__.RAISE_MESSAGES:
+            for exc, pattern in self.RAISE_MESSAGES:
                 if (exc is None or isinstance(exception, exc)) and (
                     pattern is None or pattern.match(_msg)
                 ):
@@ -672,10 +698,7 @@ class ProfileEntryMocker(ConfigEntryMocker):
     def __init__(
         self, request: "FixtureRequest", hass: "HomeAssistant", **kwargs: "Unpack[Args]"
     ):
-        if "data" in kwargs:
-            data = kwargs["data"]
-        else:
-            kwargs["data"] = data = tc.MOCK_PROFILE_CONFIG
+        data = kwargs.setdefault("data", tc.MOCK_PROFILE_CONFIG)
         super().__init__(
             request,
             hass,
@@ -707,14 +730,17 @@ def build_emulator_for_profile(
     Specifying a 'model' will try to match a suitable deviceType
     in the stored profile else it will just default
     """
-    userid = profile_config[mc.KEY_USERID_]
+
     emulator_kwargs: build_emulator_kwargs = {
         "key": profile_config[mc.KEY_KEY],
         "uuid": device_id,
-        "userId": int(userid),
+        "userId": int(profile_config[mc.KEY_USERID_]),
+        "broker": profile_config.get(mc.KEY_MQTTDOMAIN, tc.MOCK_PROFILE_MQTTDOMAIN_1),
     }
 
-    cloudprofiledata = tc.MOCK_PROFILE_STORAGE.get(f"{mlc.DOMAIN}.profile.{userid}")
+    cloudprofiledata = tc.MOCK_PROFILE_STORAGE.get(
+        f"{mlc.DOMAIN}.profile.{profile_config[mc.KEY_USERID_]}"
+    )
     if cloudprofiledata:
         cloudprofiledata = cloudprofiledata["data"]
         device_info_dict = cloudprofiledata.get("deviceInfo")
@@ -753,7 +779,7 @@ def build_emulator_config_entry(
             emulator.key = config_data[mlc.CONF_KEY]
 
     data: mlc.DeviceConfigType = {
-        mlc.CONF_DEVICE_ID: emulator.descriptor.uuid,
+        mlc.CONF_DEVICE_ID: emulator.descriptor.id,
         mlc.CONF_HOST: emulator.descriptor.macAddress_fmt,
         mlc.CONF_KEY: emulator.key,
         mlc.CONF_PAYLOAD: {
@@ -772,13 +798,16 @@ def build_emulator_config_entry(
     return data
 
 
-def build_emulators(included_uuid: "Iterable[str] | None" = None):
-    return emulator.build_emulators(
-        tc.EMULATOR_TRACES_PATH,
-        key=tc.MOCK_KEY,
-        uuid=tc.MOCK_DEVICE_UUID,
-        included_uuid=included_uuid,
-    )
+def scan_emulators(**kwargs: Unpack[build_emulators_kwargs]):
+    kwargs.setdefault("key", tc.MOCK_KEY)
+    kwargs.setdefault("uuid", tc.MOCK_DEVICE_UUID)
+    return emulator.scan_emulators(tc.EMULATOR_TRACES_PATH, **kwargs)
+
+
+def build_emulators(**kwargs: Unpack[build_emulators_kwargs]):
+    kwargs.setdefault("key", tc.MOCK_KEY)
+    kwargs.setdefault("uuid", tc.MOCK_DEVICE_UUID)
+    return emulator.build_emulators(tc.EMULATOR_TRACES_PATH, **kwargs)
 
 
 class EmulatorContext(contextlib.AbstractAsyncContextManager):
@@ -886,7 +915,7 @@ class DeviceContext(ConfigEntryMocker):
             request,
             hass,
             emulator.uuid,
-            f"{emulator.descriptor.productname}-{emulator.descriptor.productmodel}",
+            f"{emulator.descriptor.productname}-{emulator.descriptor.fqtype}",
             **kwargs,
         )
         try:
@@ -905,7 +934,7 @@ class DeviceContext(ConfigEntryMocker):
         await self.emulator_context.__aenter__()
         await super().__aenter__()
         if self.auto_poll:
-            await self.perform_coldstart()
+            await self.async_coldstart()
         return self
 
     async def __aexit__(self, exc_type, exc_value: BaseException | None, traceback):
@@ -916,7 +945,7 @@ class DeviceContext(ConfigEntryMocker):
             if exc_value:
                 exc_value.args = (*exc_value.args, self.emulator.uuid)
 
-    async def perform_coldstart(self):
+    async def async_coldstart(self):
         """
         to be called after setting up a device (context) to actually
         execute the cold-start polling sequence.
@@ -934,6 +963,10 @@ class DeviceContext(ConfigEntryMocker):
         for nh in device.ns_handlers.values():
             if not nh.last_poll_epoch:
                 assert not nh.polling_strategy, f"{nh} was not polled"
+        if device.added_entities:
+            # let dynamically created entities (during the cold start polling)
+            # be registered in HA
+            await self.time_mock.async_tick(device.ADD_ENTITIES_DELAY)
         return device
 
     async def async_setup(self):
@@ -964,7 +997,7 @@ class DeviceContext(ConfigEntryMocker):
         # perform the reload task after RELOAD_AFTER_UPDATE_DELAY
         await self.time_mock.async_tick(timedelta(seconds=ce.RELOAD_AFTER_UPDATE_DELAY))
         # (re)online the device
-        return await self.perform_coldstart()
+        return await self.async_coldstart()
 
     async def async_poll_single(self):
         """Advances the time mocker up to the next polling cycle and executes it."""
@@ -994,7 +1027,29 @@ class DeviceContext(ConfigEntryMocker):
             await self.async_poll_single()
             dt_now = self.time_mock()
 
+    async def async_assert_reloaded(self, device: "Device"):
+        """Checks an 'old' instance is not valid anymore and a new device has been created
+        following a config_entry reload (for example after an entity enable/disable)."""
+        await self.hass.async_block_till_done()
+        assert self.config_entry_loaded
+        newdevice = await self.async_coldstart()
+        assert newdevice is not device, f"Device {device} was not reloaded"
+        return newdevice
+
+    async def async_assert_not_reloaded(self, device: "Device"):
+        """Checks an 'old' instance is not valid anymore and a new device has been created
+        following a config_entry reload (for example after an entity enable/disable)."""
+        await self.hass.async_block_till_done()
+        assert (
+            self.config_entry_loaded
+        ), f"Config entry {self.config_entry_id} is not loaded"
+        assert self.device is device, f"Device {device} was reloaded"
+
     def dump_ns_handlers(self):
+        return
+        # TODO: Conditionally enable/disable this feature or develop a proper test (maybe using snapshots).
+        # This code is a nice tool to manually inspect the layout of ns handlers in a specific context
+        # but is useless and a waste of time while bulk testing and it pollutes the output
         if capsys := self.capsys:
 
             def _print_row(*values):
@@ -1271,10 +1326,10 @@ class HAMQTTMocker(contextlib.AbstractAsyncContextManager):
     async def __aexit__(self, exc_type, exc_value, traceback):
         self.async_publish_patcher.stop()
         api: "ComponentApi" = self.hass.data[mlc.DOMAIN]
-        if api and api._mqtt_connection:
+        if api and api._mqttconnection:
             from homeassistant.components.mqtt.client import UNSUBSCRIBE_COOLDOWN
 
-            await api._mqtt_connection.async_disconnect()
+            await api._mqttconnection.async_disconnect()
             await asyncio.sleep(UNSUBSCRIBE_COOLDOWN)
 
         # patch the buggy behavior of the HA mqtt client mock which leaves a dangling timer
